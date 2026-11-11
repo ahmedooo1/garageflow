@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createWorker, OEM, PSM } from "tesseract.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { extractCarteGrise, type CarteGriseExtraction, type OcrWord } from "@/lib/carte-grise";
+import { extractCarteGrise, readingLevel, type CarteGriseExtraction, type OcrWord } from "@/lib/carte-grise";
 
 /*
  * Lecture réelle (moteur Tesseract, modèle français local) des spécimens
@@ -52,14 +52,13 @@ describe("lecture réelle des spécimens", () => {
     expect(ex.fields.A?.value).toBe("AB-123-CD");
   }, 60_000);
 
-  it("autres véhicules : aucune valeur fausse n'est marquée fiable", async () => {
+  it("autres véhicules : aucune valeur fausse en « lecture nette »", async () => {
     for (const file of ["renault-nominal.png", "tesla-nominal.png"]) {
       const t = truth.vehicles[truth.images[file].vehicle!];
       const ex = await read(file);
       expect(ex.score, file).toBeGreaterThanOrEqual(8);
       for (const [k, f] of Object.entries(ex.fields)) {
-        const level = f.confidence >= 85 && !f.corrected && !f.ambiguous && f.method === "rubrique";
-        if (level) expect(f.value, `${file} ${k}`).toBe(t[k]);
+        if (readingLevel(f) === "nette") expect(f.value, `${file} ${k}`).toBe(t[k]);
       }
     }
   }, 120_000);

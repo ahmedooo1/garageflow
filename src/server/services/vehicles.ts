@@ -1,6 +1,7 @@
 import { FuelType } from "@prisma/client";
 import { z } from "zod";
 import { normalizePlate } from "@/lib/format";
+import { vinProblem } from "@/lib/vin";
 import { prisma } from "@/server/db";
 import { assertPermission, type Ctx } from "@/server/context";
 import { ConflictError, NotFoundError } from "@/server/lib/errors";
@@ -22,7 +23,9 @@ export const vehicleSchema = z.object({
     .trim()
     .toUpperCase()
     .max(17, "VIN : 17 caractères maximum")
-    .refine((v) => v === "" || /^[A-HJ-NPR-Z0-9]{11,17}$/.test(v), "VIN invalide")
+    .refine((v) => v === "" || /^[A-HJ-NPR-Z0-9]{11,17}$/.test(v), "VIN invalide : lettres et chiffres, sans I, O ni Q")
+    // 17 caractères : contrôle complet (clé de contrôle des VIN nord-américains). Moins de 17 : numéros de série anciens, acceptés.
+    .refine((v) => v.length !== 17 || vinProblem(v) === null, "VIN invalide : vérifiez chaque caractère sur la carte grise")
     .default(""),
   make: requiredText("Marque", 60),
   model: requiredText("Modèle", 60),
@@ -46,7 +49,7 @@ export const vehicleSchema = z.object({
     .trim()
     .toUpperCase()
     .max(25)
-    .refine((v) => /^[A-Z0-9*]*$/.test(v), "Type, variante, version : lettres et chiffres uniquement")
+    .refine((v) => /^[A-Z0-9*/. -]*$/.test(v), "Type mine / TVV : lettres, chiffres et / - * . uniquement")
     .default(""),
   cnit: z
     .string()

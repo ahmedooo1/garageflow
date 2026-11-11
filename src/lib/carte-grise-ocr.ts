@@ -6,41 +6,71 @@ import { extractCarteGrise, type CarteGriseExtraction, type OcrWord } from "./ca
  *   GarageFlow lui-même (/ocr/), jamais par un service tiers ;
  * - l'image est décodée et lue en mémoire, sur l'appareil ; elle n'est ni
  *   envoyée, ni écrite (pas de cache de navigateur, pas d'IndexedDB) ;
- * - seules les rubriques retenues par `extractCarteGrise` sont rendues.
+ * - seules les rubriques retenues par `extractCarteGrise` sont rendues : le
+ *   texte reconnu n'est ni conservé, ni journalisé.
+ *
+ * Mémoire : la photo d'origine est libérée dès qu'une copie réduite existe ;
+ * un seul canevas de travail vit à la fois ; le moteur (WebAssembly) est
+ * arrêté à la fin de chaque lecture, y compris en cas d'erreur, d'annulation
+ * ou de dépassement du délai.
  */
 export const OCR_ASSETS = { workerPath: "/ocr/worker.min.js", corePath: "/ocr/core", langPath: "/ocr/lang" } as const;
 
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+/** Plus grand côté de l'image de travail : au-delà, la précision ne gagne rien et la mémoire explose sur téléphone. */
 const MAX_SIDE = 2200;
+/** En deçà, les caractères sont trop petits pour le moteur : l'image est agrandie (lissage de qualité). */
+const MIN_SIDE = 1600;
+const MAX_UPSCALE = 2.5;
+export const SCAN_TIMEOUT_MS = 60_000;
 
 export type ScanStep = "chargement" | "lecture";
-export type ScanResult = { extraction: CarteGriseExtraction; orientation: 0 | 90 | 180 | 270; durationMs: number };
+export type ScanResult = { extraction: CarteGriseExtraction; orientation: 0 | 90 | 180 | 270; durationMs: number; width: number; height: number };
+export type ScanOptions = { onProgress?: (step: ScanStep, ratio: number) => void; signal?: AbortSignal; timeoutMs?: number };
 
 export class ScanError extends Error {
-  constructor(readonly code: "type" | "taille" | "image" | "moteur") {
+  constructor(readonly code: "type" | "taille" | "image" | "moteur" | "delai" | "annule") {
     super(code);
     this.name = "ScanError";
   }
 }
 
-/**
- * Image tournée et réduite si besoin. Avec `stretch`, niveaux de gris et
- * contraste étiré (2 % à 98 %) : utile sur une photo terne, mais il crée des
- * artefacts sur une image nette, d'où son usage en dernier essai seulement.
- */
-function prepare(bitmap: ImageBitmap, rotation: number, stretch = false): HTMLCanvasElement {
-  const quarter = rotation % 180 !== 0;
-  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-  const w = Math.round(bitmap.width * scale);
-  const h = Math.round(bitmap.height * scale);
+function release(canvas: HTMLCanvasElement) {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/** Copie de travail de la photo, ramenée entre MIN_SIDE et MAX_SIDE. La photo d'origine est libérée par l'appelant. */
+function baseCanvas(bitmap: ImageBitmap): HTMLCanvasElement {
+  const longest = Math.max(bitmap.width, bitmap.height);
+  if (longest < 50) throw new ScanError("image");
+  const scale = longest > MAX_SIDE ? MAX_SIDE / longest : longest < MIN_SIDE ? Math.min(MAX_UPSCALE, MIN_SIDE / longest) : 1;
   const canvas = document.createElement("canvas");
-  canvas.width = quarter ? h : w;
-  canvas.height = quarter ? w : h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new ScanError("image");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+/**
+ * Image tournée. Avec `stretch`, niveaux de gris et contraste étiré (2 % à
+ * 98 %) : utile sur une photo terne, mais il crée des artefacts sur une image
+ * nette, d'où son usage en dernier essai seulement.
+ */
+function prepare(base: HTMLCanvasElement, rotation: number, stretch: boolean): HTMLCanvasElement {
+  const quarter = rotation % 180 !== 0;
+  const canvas = document.createElement("canvas");
+  canvas.width = quarter ? base.height : base.width;
+  canvas.height = quarter ? base.width : base.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: stretch });
   if (!ctx) throw new ScanError("image");
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.rotate((rotation * Math.PI) / 180);
-  ctx.drawImage(bitmap, -w / 2, -h / 2, w, h);
+  ctx.drawImage(base, -base.width / 2, -base.height / 2);
   if (!stretch) return canvas;
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const d = img.data;
@@ -63,73 +93,103 @@ function prepare(bitmap: ImageBitmap, rotation: number, stretch = false): HTMLCa
   return canvas;
 }
 
-function release(canvas: HTMLCanvasElement) {
-  canvas.width = 0;
-  canvas.height = 0;
-}
-
 /**
- * Lit la carte grise. L'orientation normale est essayée d'abord ; si moins de
- * 6 rubriques sont lues, la photo est retournée (180°, puis 90° et 270°) et
- * le meilleur résultat est gardé.
+ * Lit la carte grise. L'orientation normale est essayée d'abord, puis la
+ * photo retournée (180°), puis les quarts de tour, et enfin un essai avec
+ * contraste renforcé. Le meilleur résultat est gardé.
  */
-export async function scanCarteGrise(file: File, onProgress?: (step: ScanStep, ratio: number) => void): Promise<ScanResult> {
+export async function scanCarteGrise(file: File, options: ScanOptions = {}): Promise<ScanResult> {
+  let finished = false;
+  const { signal } = options;
+  // Après la fin (résultat, erreur ou annulation), un message tardif du moteur ne doit plus rien afficher.
+  const onProgress = (step: ScanStep, ratio: number) => {
+    if (!finished) options.onProgress?.(step, ratio);
+  };
   if (!file.type.startsWith("image/")) throw new ScanError("type");
   if (file.size > MAX_IMAGE_BYTES) throw new ScanError("taille");
+  if (signal?.aborted) throw new ScanError("annule");
   const t0 = performance.now();
 
-  let bitmap: ImageBitmap;
-  try {
-    // Respecte l'orientation enregistrée par l'appareil photo (EXIF).
-    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-  } catch {
-    throw new ScanError("image");
-  }
+  // Arrêt demandé par l'utilisateur, ou délai dépassé : la lecture en cours est abandonnée et le moteur arrêté.
+  let stop: (e: ScanError) => void = () => undefined;
+  const stopped = new Promise<never>((_, reject) => (stop = reject));
+  stopped.catch(() => undefined);
+  const onAbort = () => stop(new ScanError("annule"));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => stop(new ScanError("delai")), options.timeoutMs ?? SCAN_TIMEOUT_MS);
 
-  onProgress?.("chargement", 0);
-  let worker: Awaited<ReturnType<typeof import("tesseract.js")["createWorker"]>>;
+  let base: HTMLCanvasElement | null = null;
+  let worker: Awaited<ReturnType<typeof import("tesseract.js")["createWorker"]>> | null = null;
   try {
-    const { createWorker, OEM, PSM } = await import("tesseract.js");
-    worker = await createWorker("fra", OEM.LSTM_ONLY, {
-      ...OCR_ASSETS,
-      workerBlobURL: false,
-      cacheMethod: "none",
-      logger: (m: { status: string; progress: number }) => {
-        if (m.status.startsWith("loading")) onProgress?.("chargement", m.progress);
-      },
-    });
-    // Texte épars : chaque code de rubrique et chaque valeur sont lus séparément, avec leur position.
-    await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
-  } catch {
-    bitmap.close();
-    throw new ScanError("moteur");
-  }
+    let bitmap: ImageBitmap;
+    try {
+      // Respecte l'orientation enregistrée par l'appareil photo (EXIF).
+      bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    } catch {
+      throw new ScanError("image");
+    }
+    try {
+      base = baseCanvas(bitmap);
+    } finally {
+      // La photo en pleine définition (jusqu'à 200 Mo décodée) n'est plus utile : seule la copie réduite est gardée.
+      bitmap.close();
+    }
+    const { width, height } = base;
 
-  let best: ScanResult | null = null;
-  // Orientation normale, puis retournée, puis quarts de tour ; enfin, contraste renforcé dans la meilleure orientation.
-  const attempts: { rotation: 0 | 90 | 180 | 270; stretch: boolean }[] = [0, 180, 90, 270].map((r) => ({ rotation: r as 0 | 90 | 180 | 270, stretch: false }));
-  try {
+    onProgress("chargement", 0);
+    try {
+      const { createWorker, OEM, PSM } = await Promise.race([import("tesseract.js"), stopped]);
+      const starting = createWorker("fra", OEM.LSTM_ONLY, {
+        ...OCR_ASSETS,
+        workerBlobURL: false,
+        cacheMethod: "none",
+        // Seuls l'état et l'avancement sont lus : jamais le texte reconnu.
+        logger: (m: { status: string; progress: number }) => {
+          if (m.status.startsWith("loading")) onProgress("chargement", m.progress);
+        },
+        errorHandler: () => undefined,
+      });
+      // Arrêt pendant le démarrage : le moteur est arrêté dès qu'il a fini de se lancer, il ne reste pas en mémoire.
+      starting
+        .then((w) => {
+          if (finished) void w.terminate();
+        })
+        .catch(() => undefined);
+      worker = await Promise.race([starting, stopped]);
+      // Texte épars : chaque code de rubrique et chaque valeur sont lus séparément, avec leur position.
+      await Promise.race([worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT }), stopped]);
+    } catch (e) {
+      throw e instanceof ScanError ? e : new ScanError("moteur");
+    }
+
+    let best: { extraction: CarteGriseExtraction; orientation: 0 | 90 | 180 | 270 } | null = null;
+    const attempts: { rotation: 0 | 90 | 180 | 270; stretch: boolean }[] = ([0, 180, 90, 270] as const).map((rotation) => ({ rotation, stretch: false }));
     for (let i = 0; i < attempts.length; i++) {
-      onProgress?.("lecture", i / (attempts.length + 1));
+      onProgress("lecture", i / (attempts.length + 1));
       const { rotation, stretch } = attempts[i];
-      const canvas = prepare(bitmap, rotation, stretch);
+      const canvas = prepare(base, rotation, stretch);
       try {
-        const r = await worker.recognize(canvas, {}, { blocks: true, text: false });
+        const r = await Promise.race([worker.recognize(canvas, {}, { blocks: true, text: false }), stopped]);
         const words: OcrWord[] = (r.data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.words.map((w) => ({ text: w.text, confidence: w.confidence, bbox: w.bbox })))));
         const extraction = extractCarteGrise(words);
-        if (!best || extraction.score > best.extraction.score) best = { extraction, orientation: rotation, durationMs: 0 };
+        if (!best || extraction.score > best.extraction.score) best = { extraction, orientation: rotation };
+      } catch (e) {
+        throw e instanceof ScanError ? e : new ScanError("moteur");
       } finally {
         release(canvas);
       }
-      if (best && best.extraction.score >= 9) break;
+      if (best.extraction.score >= 9) break;
       // Après les quatre orientations sans résultat complet : un dernier essai avec contraste renforcé.
-      if (i === 3 && best && best.extraction.score >= 1) attempts.push({ rotation: best.orientation, stretch: true });
+      if (i === 3 && best.extraction.score >= 1) attempts.push({ rotation: best.orientation, stretch: true });
     }
+    onProgress("lecture", 1);
+    const result = best ?? { extraction: extractCarteGrise([]), orientation: 0 as const };
+    return { ...result, durationMs: Math.round(performance.now() - t0), width, height };
   } finally {
-    bitmap.close();
-    await worker.terminate().catch(() => undefined);
+    finished = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    if (base) release(base);
+    await worker?.terminate().catch(() => undefined);
   }
-  onProgress?.("lecture", 1);
-  const result = best ?? { extraction: extractCarteGrise([]), orientation: 0 as const, durationMs: 0 };
-  return { ...result, durationMs: Math.round(performance.now() - t0) };
 }

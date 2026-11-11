@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { contentSecurityPolicy } from "@/lib/csp";
 
 const SESSION_COOKIE = "gf_session";
 
@@ -20,6 +21,7 @@ export function proxy(request: NextRequest) {
   }
 
   const response = NextResponse.next();
+  response.headers.set("Content-Security-Policy", contentSecurityPolicy());
   response.headers.set("X-Frame-Options", "DENY");
   response.headers.set("X-Content-Type-Options", "nosniff");
   response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");

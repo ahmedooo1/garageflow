@@ -1,6 +1,7 @@
 import type { FuelType } from "@prisma/client";
 import { mapFuel } from "./fuel";
 import { parseFrenchPlate } from "./plate";
+import { vinContradictsMake, vinProblem } from "./vin";
 
 /**
  * Extraction des rubriques techniques d'un certificat d'immatriculation à
@@ -12,8 +13,10 @@ import { parseFrenchPlate } from "./plate";
  * - liste blanche : seules les rubriques de `CARTE_GRISE_FIELDS` sont lues ;
  * - la zone C (titulaire : nom, adresse) et toute rubrique non listée sont
  *   écartées, ainsi que les mots qui ne suivent aucune rubrique reconnue ;
- * - chaque valeur est validée par son format ; une valeur douteuse est
- *   proposée « à vérifier » ou laissée vide, jamais inventée.
+ * - chaque valeur est validée par son format ; une lecture qui ne passe pas
+ *   la validation est rejetée, jamais « réparée » : aucun caractère n'est
+ *   substitué (pas de O changé en 0, de I en 1…). La lecture rejetée est
+ *   montrée telle quelle à l'utilisateur, qui saisit la bonne valeur.
  */
 export const CARTE_GRISE_FIELDS = ["A", "B", "D.1", "D.2", "D.2.1", "D.3", "E", "P.1", "P.2", "P.3", "P.6"] as const;
 export type CarteGriseField = (typeof CARTE_GRISE_FIELDS)[number];
@@ -34,32 +37,47 @@ export const CARTE_GRISE_LABELS: Record<CarteGriseField, string> = {
 
 export type OcrWord = { text: string; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } };
 
+/** Raisons pour lesquelles une lecture, bien que valide, doit être comparée à la carte avec attention. */
+export type FieldFlag = "hors_rubrique" | "code_approximatif" | "caractere_ambigu" | "marque_inconnue" | "valeur_inhabituelle" | "incoherence_vin_marque";
+
+export const FLAG_LABELS: Record<FieldFlag, string> = {
+  hors_rubrique: "trouvé hors de sa rubrique",
+  code_approximatif: "code de rubrique mal lu",
+  caractere_ambigu: "O/0 ou I/1 possibles",
+  marque_inconnue: "marque non reconnue",
+  valeur_inhabituelle: "valeur inhabituelle",
+  incoherence_vin_marque: "VIN et marque ne concordent pas",
+};
+
 export type ExtractedField = {
   value: string;
-  /** Confiance de 0 à 100 : celle du moteur, réduite si la valeur a dû être corrigée ou trouvée hors rubrique. */
+  /** Confiance du moteur, de 0 à 100 : la plus faible des mots de la valeur. Mesure la netteté de la lecture, pas son exactitude. */
   confidence: number;
-  /** « rubrique » : lue après son code ; « motif » : reconnue à sa forme (VIN, plaque) ailleurs sur la carte. */
-  method: "rubrique" | "motif";
-  /** Corrections appliquées (O lu au lieu de 0…), affichées pour vérification. */
-  corrected: boolean;
-  /** Code alphanumérique contenant O/0 ou I/1 : impossible à trancher par le contexte, toujours à vérifier. */
-  ambiguous: boolean;
+  flags: FieldFlag[];
 };
+
+/** Lecture écartée par la validation : montrée telle quelle, jamais reprise dans le formulaire. */
+export type RejectedReading = { raw: string; reason: string };
 
 export type CarteGriseExtraction = {
   fields: Partial<Record<CarteGriseField, ExtractedField>>;
+  rejected: Partial<Record<CarteGriseField, RejectedReading>>;
   missing: CarteGriseField[];
   /** Nombre de rubriques valides : sert à choisir la bonne orientation. */
   score: number;
 };
 
+/** Identifiants du véhicule : toujours confirmés un par un, quelle que soit la netteté de la lecture. */
+export const CRITICAL_FIELDS: readonly CarteGriseField[] = ["A", "E"];
+
 /**
- * « fiable » seulement si la valeur a été lue après son code, sans correction,
- * sans caractère ambigu, avec une confiance d'au moins 85 % ; sinon « à vérifier ».
+ * Netteté de la lecture. « nette » : confiance d'au moins 85 % et aucune
+ * réserve. Ce n'est pas une garantie d'exactitude : un caractère peut être
+ * lu nettement et à tort. Seule la comparaison avec la carte fait foi.
  */
-export function confidenceLevel(m: ExtractedField | undefined): "fiable" | "a_verifier" | "non_lu" {
+export function readingLevel(m: ExtractedField | undefined): "nette" | "incertaine" | "non_lu" {
   if (!m) return "non_lu";
-  return m.confidence >= 85 && !m.corrected && !m.ambiguous && m.method === "rubrique" ? "fiable" : "a_verifier";
+  return m.confidence >= 85 && m.flags.length === 0 ? "nette" : "incertaine";
 }
 
 /** Rubriques connues mais non retenues : elles terminent la valeur précédente et sont ignorées. */
@@ -69,6 +87,7 @@ const OTHER_CODES = new Set([
 ]);
 const KEPT = new Set<string>(CARTE_GRISE_FIELDS);
 const SINGLE_LETTER_CODES = new Set(["A", "B", "E", "G", "H", "I", "J", "K", "Q"]);
+const CODE_LIKE = /^[A-Za-z][.,:;]?\d(?:[.,:;]?[0-9A-Za-z])?[.,:;|]?$/;
 
 /** Code de rubrique, tolérant aux erreurs de lecture courantes (« D1 », « D:3 », « P2 », « c.41 »). */
 export function normalizeCode(raw: string): string | null {
@@ -83,9 +102,27 @@ export function normalizeCode(raw: string): string | null {
   return KEPT.has(code) || OTHER_CODES.has(code) ? code : null;
 }
 
-type Segment = { code: string; words: OcrWord[] };
+type Token = { code: string | null; exact: boolean; dotted: boolean; codeLike: boolean };
 
-/** Regroupe les mots en lignes (même hauteur), puis en segments « code + valeur ». */
+function classify(text: string): Token {
+  const t = text.trim();
+  const code = normalizeCode(t);
+  const exact = code !== null && code === t;
+  return { code, exact, dotted: exact && t.includes("."), codeLike: code !== null || (t.length <= 6 && CODE_LIKE.test(t)) };
+}
+
+/** `code` vaut « ? » pour un code illisible : ses mots ne sont rattachés à aucune rubrique. */
+type Segment = { code: string; exact: boolean; words: OcrWord[] };
+const isOwnerSegment = (s: Segment) => s.code === "?" || s.code.startsWith("C.");
+
+/**
+ * Regroupe les mots en lignes (même hauteur), puis en segments « code + valeur ».
+ *
+ * Un code écrit sous sa forme exacte avec point (« D.2.1 », « C.3 ») ouvre
+ * toujours un segment. Une forme approchée ou une lettre seule (« C3 », « A »)
+ * n'en ouvre un qu'en début de ligne ou après un saut de colonne, et jamais
+ * juste après un code : « D.3 C3 » est la Citroën C3, pas la rubrique C.3.
+ */
 function segments(words: OcrWord[]): { segments: Segment[]; all: OcrWord[] } {
   const all = words.filter((w) => w.text.trim() && w.bbox.y1 > w.bbox.y0);
   if (!all.length) return { segments: [], all };
@@ -104,14 +141,21 @@ function segments(words: OcrWord[]): { segments: Segment[]; all: OcrWord[] } {
     let current: Segment | null = null;
     let prev: OcrWord | null = null;
     for (const w of row) {
-      const code = normalizeCode(w.text);
-      if (code) {
-        current = { code, words: [] };
+      const t = classify(w.text);
+      const gap = prev ? w.bbox.x0 - prev.bbox.x1 : Infinity;
+      const columnBreak = !prev || gap > h * 2.2;
+      const expectingValue = current !== null && current.words.length === 0 && gap <= h * 9;
+      let opens: string | null = null;
+      if (t.dotted && t.code) opens = t.code;
+      else if (t.codeLike && !expectingValue && columnBreak) opens = t.code ?? "?";
+
+      if (opens) {
+        current = { code: opens, exact: t.exact, words: [] };
         out.push(current);
-      } else if (current && prev) {
-        const gap = w.bbox.x0 - prev.bbox.x1;
-        // Entre le code et sa valeur, l'écart peut être grand ; entre deux mots d'une valeur, il est petit.
-        const limit = current.words.length === 0 ? h * 9 : h * 2.2;
+      } else if (current) {
+        // Zone du titulaire ou code illisible : tout le reste de la ligne y est rattaché, sans limite d'écart.
+        // Ailleurs : l'écart peut être grand entre le code et sa valeur, il est petit entre deux mots d'une valeur.
+        const limit = isOwnerSegment(current) ? Infinity : current.words.length === 0 ? h * 9 : h * 2.2;
         if (gap <= limit) current.words.push(w);
         else current = null; // colonne suivante sans code lisible : mots orphelins, ignorés
       }
@@ -121,172 +165,151 @@ function segments(words: OcrWord[]): { segments: Segment[]; all: OcrWord[] } {
   return { segments: out, all };
 }
 
-const mean = (ws: OcrWord[]) => (ws.length ? ws.reduce((a, w) => a + w.confidence, 0) / ws.length : 0);
-
-/** Corrections de lecture dans une zone qui ne contient que des chiffres. */
-function digitsOnly(s: string): { v: string; corrected: boolean } {
-  const v = s.replace(/[Oo]/g, "0").replace(/[Il|]/g, "1").replace(/S/g, "5").replace(/B/g, "8");
-  return { v, corrected: v !== s };
-}
-
-const VIN_RE = /^[A-HJ-NPR-Z0-9]{17}$/;
-function vin(raw: string): { v: string; corrected: boolean } | null {
-  const s = raw.toUpperCase().replace(/[\s-]/g, "");
-  // Un VIN ne contient jamais I, O ni Q (ISO 3779) : ce sont des 1 et des 0 mal lus.
-  const v = s.replace(/[OQ]/g, "0").replace(/I/g, "1");
-  return VIN_RE.test(v) ? { v, corrected: v !== s } : null;
-}
-
-function date(raw: string, now: Date): { v: string; corrected: boolean } | null {
-  const { v: d, corrected } = digitsOnly(raw.replace(/\s/g, ""));
-  const m = /^(\d{2})[/.-](\d{2})[/.-](\d{4})$/.exec(d);
-  if (!m) return null;
-  const [day, month, year] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  if (dt.getUTCDate() !== day || dt.getUTCMonth() !== month - 1 || year < 1900 || dt.getTime() > now.getTime() + 86_400_000) return null;
-  return { v: `${m[1]}/${m[2]}/${m[3]}`, corrected };
-}
-
-function integer(raw: string, min: number, max: number): { v: string; corrected: boolean } | null {
-  const { v, corrected } = digitsOnly(raw.replace(/\s/g, "").replace(/[,.]0+$/, ""));
-  if (!/^\d+$/.test(v)) return null;
-  const n = Number(v);
-  return n >= min && n <= max ? { v: String(n), corrected } : null;
-}
-
-const FUEL_FIXES: Record<string, string> = { G0: "GO", CO: "GO", C0: "GO", "6O": "GO", E5: "ES", EI: "EL", E1: "EL", GF: "GP" };
-function fuel(raw: string): { v: string; corrected: boolean } | null {
-  const s = raw.toUpperCase().replace(/[^A-Z0-9/]/g, "");
-  const fixed = FUEL_FIXES[s] ?? s;
-  return mapFuel(fixed) ? { v: fixed, corrected: fixed !== s } : null;
-}
-
-/** Marques courantes en France : une marque inconnue reste proposée, mais « à vérifier ». */
-const MAKES = new Set(
-  "ABARTH ALFA ROMEO ALPINE ASTON MARTIN AUDI BENTLEY BMW BYD CADILLAC CHEVROLET CHRYSLER CITROEN CUPRA DACIA DAEWOO DAIHATSU DODGE DS FERRARI FIAT FORD HONDA HYUNDAI INFINITI ISUZU IVECO JAGUAR JEEP KIA LADA LAMBORGHINI LANCIA LAND ROVER LEXUS LIGIER LOTUS LYNK MASERATI MAZDA MERCEDES MERCEDES-BENZ MG MICROCAR MINI MITSUBISHI NISSAN OPEL PEUGEOT POLESTAR PORSCHE RENAULT ROVER SAAB SEAT SKODA SMART SSANGYONG SUBARU SUZUKI TESLA TOYOTA VOLKSWAGEN VW VOLVO AIXAM".split(
+/** Marques courantes en France : une marque inconnue reste proposée, avec une réserve. */
+const MAKES = new Set([
+  ..."ABARTH ALPINE AUDI BENTLEY BMW BYD CADILLAC CHEVROLET CHRYSLER CITROEN CUPRA DACIA DAEWOO DAIHATSU DODGE DS FERRARI FIAT FORD HONDA HYUNDAI INFINITI ISUZU IVECO JAGUAR JEEP KIA LADA LAMBORGHINI LANCIA LEXUS LIGIER LOTUS LYNK MASERATI MAZDA MERCEDES MERCEDES-BENZ MG MICROCAR MINI MITSUBISHI NISSAN OPEL PEUGEOT POLESTAR PORSCHE RENAULT ROVER SAAB SEAT SKODA SMART SSANGYONG SUBARU SUZUKI TESLA TOYOTA VOLKSWAGEN VW VOLVO AIXAM".split(
     " ",
   ),
-);
-const MULTI_WORD_MAKES = ["ALFA ROMEO", "ASTON MARTIN", "LAND ROVER"];
+  "ALFA ROMEO",
+  "ASTON MARTIN",
+  "LAND ROVER",
+]);
+const isKnownMake = (s: string) => MAKES.has(s) || MAKES.has(s.split(" ")[0]);
 
-function make(raw: string): { v: string; known: boolean } | null {
-  const s = raw.toUpperCase().replace(/[^A-Z0-9 -]/g, "").replace(/\s+/g, " ").trim();
-  if (s.length < 2 || s.length > 30 || /\d{3,}/.test(s)) return null;
-  const known = MAKES.has(s) || MULTI_WORD_MAKES.includes(s) || MAKES.has(s.split(" ")[0]);
-  return { v: s, known };
+/** Ponctuation parasite en bord de mot (bord de cadre, pli) : retirée pour les seuls libellés, jamais pour un identifiant. */
+const trimEdges = (s: string) => s.replace(/^[\s.,;:|_'"()-]+|[\s.,;:|_'"()-]+$/g, "");
+
+export type Validation = { ok: true; value: string; flags: FieldFlag[] } | { ok: false; error: string };
+const valid = (value: string, flags: FieldFlag[] = []): Validation => ({ ok: true, value, flags });
+const invalid = (error: string): Validation => ({ ok: false, error });
+
+/**
+ * Validation stricte d'une rubrique, pour une lecture comme pour une saisie.
+ * Seule la mise en forme est normalisée (casse, espaces, séparateurs de date) :
+ * aucun caractère n'est remplacé par un autre.
+ */
+export function validateRubrique(key: CarteGriseField, input: string, now = new Date()): Validation {
+  const raw = input.normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!raw) return invalid("valeur vide");
+  switch (key) {
+    case "A": {
+      const p = parseFrenchPlate(raw);
+      return p ? valid(p.display) : invalid("format AA-123-AA ou 123 ABC 75 attendu");
+    }
+    case "B": {
+      const m = /^(\d{2})[/.-](\d{2})[/.-](\d{4})$/.exec(raw.replace(/\s/g, ""));
+      if (!m) return invalid("date JJ/MM/AAAA attendue");
+      const [day, month, year] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      const dt = new Date(Date.UTC(year, month - 1, day));
+      if (dt.getUTCDate() !== day || dt.getUTCMonth() !== month - 1 || year < 1900) return invalid("date impossible");
+      if (dt.getTime() > now.getTime() + 86_400_000) return invalid("date dans le futur");
+      return valid(`${m[1]}/${m[2]}/${m[3]}`);
+    }
+    case "D.1": {
+      const s = trimEdges(raw).toUpperCase();
+      if (!/^[A-Z0-9][A-Z0-9 -]{1,29}$/.test(s) || s.split(" ").length > 3 || /\d{3,}/.test(s)) return invalid("nom de marque attendu");
+      return valid(s, isKnownMake(s) ? [] : ["marque_inconnue"]);
+    }
+    case "D.2": {
+      const s = raw.toUpperCase();
+      if (!/^[A-Z0-9*/. -]{1,25}$/.test(s)) return invalid("lettres, chiffres et / - * . uniquement, 25 caractères au plus");
+      return valid(s, /[O0I1]/.test(s) ? ["caractere_ambigu"] : []);
+    }
+    case "D.2.1": {
+      const s = raw.toUpperCase().replace(/\s/g, "");
+      if (!/^[A-Z0-9]{10,15}$/.test(s)) return invalid("10 à 15 lettres et chiffres attendus");
+      const flags: FieldFlag[] = [];
+      if (/[O0I1]/.test(s)) flags.push("caractere_ambigu");
+      if (s.length !== 12 && s.length !== 15) flags.push("valeur_inhabituelle");
+      return valid(s, flags);
+    }
+    case "D.3": {
+      const s = trimEdges(raw).toUpperCase();
+      if (!/^[\p{L}\p{N}][\p{L}\p{N} .+'-]{0,39}$/u.test(s) || s.split(" ").length > 5) return invalid("dénomination de 40 caractères au plus attendue");
+      return valid(s);
+    }
+    case "E": {
+      const s = raw.toUpperCase().replace(/\s/g, "");
+      const problem = vinProblem(s);
+      return problem ? invalid(problem) : valid(s);
+    }
+    case "P.1":
+      return integer(raw, /^\d{2,5}$/, 40, 10_000, 8000);
+    case "P.2":
+      return integer(raw.replace(/[.,]0{1,2}$/, ""), /^\d{1,4}$/, 1, 2000, 600);
+    case "P.3": {
+      const s = raw.toUpperCase().replace(/\s/g, "");
+      // Deux lettres ; seule exception chiffrée connue : H2 (hydrogène).
+      if (!/^[A-Z]{2}$/.test(s) && s !== "H2") return invalid("code d'énergie à deux lettres attendu (GO, ES, EL…)");
+      return valid(s, mapFuel(s) ? [] : ["valeur_inhabituelle"]);
+    }
+    case "P.6":
+      return integer(raw, /^\d{1,3}$/, 1, 200, 60);
+  }
 }
 
-function alnum(raw: string, min: number, max: number): string | null {
-  const s = raw.toUpperCase().replace(/[^A-Z0-9*]/g, "");
-  return s.length >= min && s.length <= max ? s : null;
+function integer(raw: string, shape: RegExp, min: number, max: number, unusualAbove: number): Validation {
+  const s = raw.replace(/\s/g, "");
+  if (!shape.test(s)) return invalid("nombre entier attendu");
+  const n = Number(s);
+  if (n < min || n > max) return invalid(`valeur hors limites (${min} à ${max})`);
+  return valid(String(n), n > unusualAbove ? ["valeur_inhabituelle"] : []);
 }
 
-function commercialName(raw: string): string | null {
-  const s = raw.replace(/[^\p{L}\p{N} .+'-]/gu, "").replace(/\s+/g, " ").trim();
-  return s.length >= 1 && s.length <= 40 ? s.toUpperCase() : null;
-}
+/** Rubriques dont la lecture rejetée peut être montrée : des identifiants et des nombres, jamais du texte libre. */
+const SHOW_REJECTED = new Set<CarteGriseField>(["A", "B", "D.2.1", "E", "P.1", "P.2", "P.3", "P.6"]);
 
 export function extractCarteGrise(words: OcrWord[], now = new Date()): CarteGriseExtraction {
   const { segments: segs, all } = segments(words);
   const fields: Partial<Record<CarteGriseField, ExtractedField>> = {};
-  const set = (key: CarteGriseField, value: string, ws: OcrWord[], corrected: boolean, method: ExtractedField["method"] = "rubrique", penalty = 0) => {
-    if (fields[key]) return;
-    const base = mean(ws);
-    const confidence = Math.max(0, Math.round(base - (corrected ? 12 : 0) - penalty - (method === "motif" ? 10 : 0)));
-    const ambiguous = (key === "D.2" || key === "D.2.1") && /[O0I1]/.test(value);
-    fields[key] = { value, confidence, method, corrected, ambiguous };
-  };
+  const rejected: Partial<Record<CarteGriseField, RejectedReading>> = {};
+
+  // Mots de la zone du titulaire : ils ne doivent se retrouver dans aucune valeur. Les marques sont
+  // exclues de cette liste, car le titulaire d'un véhicule en location est souvent « PEUGEOT FINANCE », etc.
+  const ownerWords = new Set(segs.filter(isOwnerSegment).flatMap((s) => s.words));
+  const ownerTokens = new Set(
+    [...ownerWords].flatMap((w) => w.text.toUpperCase().split(/[^\p{L}]+/u)).filter((t) => t.length >= 3 && !MAKES.has(t)),
+  );
+  const mentionsOwner = (value: string) => value.split(/[^\p{L}]+/u).some((t) => ownerTokens.has(t));
 
   for (const seg of segs) {
-    // Zone C (titulaire) et rubriques non retenues : jamais lues.
+    // Zone C (titulaire), codes illisibles et rubriques non retenues : jamais lus.
     if (!KEPT.has(seg.code) || seg.words.length === 0) continue;
-    const ws = seg.words;
-    const raw = ws.map((w) => w.text).join(" ");
     const key = seg.code as CarteGriseField;
-    switch (key) {
-      case "A": {
-        const p = parseFrenchPlate(raw) ?? parseFrenchPlate(raw.replace(/0/g, "O")) ?? parseFrenchPlate(digitsOnly(raw).v);
-        if (p) set(key, p.display, ws, p.display.replace(/-/g, "") !== raw.toUpperCase().replace(/[^A-Z0-9]/g, ""));
-        break;
-      }
-      case "B": {
-        const d = date(raw, now);
-        if (d) set(key, d.v, ws, d.corrected);
-        break;
-      }
-      case "D.1": {
-        const m = make(raw);
-        if (m) set(key, m.v, ws, false, "rubrique", m.known ? 0 : 25);
-        break;
-      }
-      case "D.2": {
-        const v = alnum(raw, 1, 25);
-        if (v) set(key, v, ws, false);
-        break;
-      }
-      case "D.2.1": {
-        const v = alnum(raw, 8, 20);
-        if (v) set(key, v, ws, false);
-        break;
-      }
-      case "D.3": {
-        const v = commercialName(raw);
-        if (v) set(key, v, ws, false);
-        break;
-      }
-      case "E": {
-        const v = vin(raw);
-        if (v) set(key, v.v, ws, v.corrected);
-        break;
-      }
-      case "P.1": {
-        const v = integer(raw, 50, 10_000);
-        if (v) set(key, v.v, ws, v.corrected);
-        break;
-      }
-      case "P.2": {
-        const v = integer(raw, 1, 2000);
-        if (v) set(key, v.v, ws, v.corrected);
-        break;
-      }
-      case "P.3": {
-        const v = fuel(raw);
-        if (v) set(key, v.v, ws, v.corrected);
-        break;
-      }
-      case "P.6": {
-        const v = integer(raw, 1, 200);
-        if (v) set(key, v.v, ws, v.corrected);
-        break;
-      }
+    if (fields[key]) continue;
+    const raw = seg.words.map((w) => w.text).join(" ");
+    const v = validateRubrique(key, raw, now);
+    if (v.ok && !mentionsOwner(v.value)) {
+      const flags = [...v.flags];
+      if (!seg.exact) flags.push("code_approximatif");
+      fields[key] = { value: v.value, confidence: Math.round(Math.min(...seg.words.map((w) => w.confidence))), flags };
+      delete rejected[key];
+    } else if (!rejected[key]) {
+      rejected[key] = { raw: v.ok || !SHOW_REJECTED.has(key) ? "" : raw.slice(0, 28), reason: v.ok ? "lecture écartée" : v.error };
     }
   }
 
-  // Formes reconnaissables sans leur code : VIN (17 caractères) et plaque SIV.
-  // Les mots situés après un code de la zone C ne sont jamais pris.
-  const ownerWords = new Set(segs.filter((s) => s.code.startsWith("C.")).flatMap((s) => s.words));
+  // Formes reconnaissables sans leur code : VIN de 17 caractères valide et plaque AA-123-AA.
+  // Les mots de la zone du titulaire ne sont jamais candidats.
   const candidates = all.filter((w) => !ownerWords.has(w));
   if (!fields.E) {
-    for (const w of candidates) {
-      const v = vin(w.text);
-      if (v && /\d/.test(v.v) && /[A-Z]/.test(v.v)) {
-        set("E", v.v, [w], v.corrected, "motif");
-        break;
-      }
-    }
+    const w = candidates.find((c) => vinProblem(c.text) === null);
+    if (w) fields.E = { value: w.text.toUpperCase(), confidence: Math.round(w.confidence), flags: ["hors_rubrique"] };
   }
   if (!fields.A) {
-    for (const w of candidates) {
-      const p = /^[A-Z]{2}-\d{3}-[A-Z]{2}$/.test(w.text.toUpperCase()) ? parseFrenchPlate(w.text) : null;
-      if (p) {
-        set("A", p.display, [w], false, "motif");
-        break;
-      }
-    }
+    const w = candidates.find((c) => /^[A-Z]{2}-\d{3}-[A-Z]{2}$/.test(c.text) && parseFrenchPlate(c.text));
+    if (w) fields.A = { value: w.text, confidence: Math.round(w.confidence), flags: ["hors_rubrique"] };
+  }
+  for (const k of ["A", "E"] as const) if (fields[k]) delete rejected[k];
+
+  // Cohérence entre le VIN et la marque : signalée sur les deux, jamais corrigée.
+  if (fields.E && fields["D.1"] && vinContradictsMake(fields.E.value, fields["D.1"].value)) {
+    fields.E.flags.push("incoherence_vin_marque");
+    fields["D.1"].flags.push("incoherence_vin_marque");
   }
 
   const missing = CARTE_GRISE_FIELDS.filter((k) => !fields[k]);
-  return { fields, missing, score: CARTE_GRISE_FIELDS.length - missing.length };
+  return { fields, rejected, missing, score: CARTE_GRISE_FIELDS.length - missing.length };
 }
 
 /** Correspondance rubrique → champ du formulaire véhicule. */
