@@ -17,6 +17,7 @@ export function VehicleForm({
   customerId,
   returnTo,
   plateLookup = false,
+  carteGriseMesure = false,
 }: {
   vehicle?: Vehicle;
   customers: CustomerOption[];
@@ -24,6 +25,8 @@ export function VehicleForm({
   returnTo?: string;
   /** Recherche par immatriculation activée sur le serveur (création uniquement). */
   plateLookup?: boolean;
+  /** Mode relevé du protocole de test de lecture de carte grise, accordé par le serveur. */
+  carteGriseMesure?: boolean;
 }) {
   const action = vehicle ? updateVehicleAction : createVehicleAction;
   const selected = vehicle?.customerId ?? customerId ?? "";
@@ -54,7 +57,7 @@ export function VehicleForm({
             />
           </Field>
           {!vehicle && plateLookup && <PlateLookup />}
-          <CarteGriseScan />
+          <CarteGriseScan measure={!vehicle && carteGriseMesure} />
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="VIN (numéro de série)" name="vin" error={state.fields?.vin}>
               <input id="vin" name="vin" className="input font-mono uppercase" defaultValue={vehicle?.vin} maxLength={17} autoCapitalize="characters" />

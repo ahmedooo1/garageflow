@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { PrismaClient } from "@prisma/client";
+import sharp from "sharp";
 import { buildReport } from "../scripts/rapport-precision-lib.mjs";
 import { devices, expect, test, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Request } from "@playwright/test";
 
@@ -103,6 +104,10 @@ test("lecture, vérification explicite, enregistrement : rien n'est envoyé, con
   const csp = response?.headers()["content-security-policy"] ?? "";
   expect(csp).toContain("connect-src 'self'");
   expect(csp).not.toContain("'unsafe-eval'");
+  // Scripts autorisés par nonce : pas de script en ligne libre sur la page où la carte est lue.
+  expect(csp).toMatch(/script-src 'self' 'nonce-[A-Za-z0-9+/=]{20,}' 'strict-dynamic';/);
+  expect(csp).not.toContain("'unsafe-inline' 'wasm");
+  expect(csp.split("; ").find((d) => d.startsWith("script-src"))).not.toContain("unsafe-inline");
   const storageDir = join(process.cwd(), process.env.STORAGE_LOCAL_DIR ?? "storage");
   const filesBefore = countFiles(storageDir);
 
@@ -114,19 +119,20 @@ test("lecture, vérification explicite, enregistrement : rien n'est envoyé, con
   await expect(page.getByLabel("D.1 Marque")).toHaveValue("PEUGEOT");
   await expect(page.getByLabel("E VIN")).toHaveValue("VF3LBYHZPMS000001");
 
-  // La netteté n'est pas présentée comme une garantie.
-  await expect(region!).toContainText("le pourcentage mesure la netteté, pas l'exactitude");
+  // Aucun score, aucun pourcentage, aucun mot qui évoque la netteté ou une garantie d'exactitude.
+  await expect(region!).toContainText("l'absence d'alerte n'est pas une garantie");
   await expect(region!).toContainText("Seule la carte grise fait foi");
-  await expect(page.getByTestId("cg-niveau-D.1")).toContainText("Lecture nette");
-  await expect(region!).not.toContainText(/fiable|garanti|certifi/i);
+  await expect(page.getByTestId("cg-niveau-D.1")).toHaveText("Lu par le logiciel, à comparer avec la carte");
+  await expect(region!).not.toContainText(/fiable|certifi|netteté|lecture nette|confiance|%/i);
 
   // Rien n'est repris avant confirmation, et la confirmation est explicite, rubrique par rubrique.
   const report = page.getByRole("button", { name: "Reporter dans le formulaire" });
   await expect(page.locator("#make")).toHaveValue("");
   await expect(report).toBeDisabled();
   await expect(page.getByTestId("cg-reste")).toContainText(/Reste à vérifier sur la carte : A, .*E/);
-  // L'immatriculation, bien que lue nettement, doit être confirmée ; la cocher seule ne suffit pas.
-  await expect(page.getByTestId("cg-niveau-A")).toContainText("Lecture nette");
+  // L'immatriculation, bien que lue sans alerte, doit être confirmée ; la cocher seule ne suffit pas.
+  await expect(page.getByTestId("cg-niveau-A")).toHaveText("Lu par le logiciel, à comparer avec la carte");
+  await expect(page.getByText("Vérifié sur la carte (obligatoire)")).toHaveCount(2);
   await page.getByLabel("A vérifié sur la carte").check();
   await expect(report).toBeDisabled();
   // Une valeur retapée vaut vérification.
@@ -227,8 +233,8 @@ test("valeur non valide : jamais corrigée automatiquement, et le report est blo
   await expect(page.getByText(/VIN invalide/).first()).toBeVisible();
 });
 
-test("protocole de mesure : relevé sans aucune valeur, rapport par rubrique, sur tous les spécimens", async ({ browser }) => {
-  test.setTimeout(600_000);
+test("protocole de mesure : relevé sans aucune valeur, deux méthodes comparées, rapport par rubrique, sur tous les spécimens", async ({ browser }) => {
+  test.setTimeout(900_000);
   const page = await openPage(browser);
   await page.goto(`/app/vehicules/new?customerId=${customerId}&mesure=1`);
   const requests: Request[] = [];
@@ -237,8 +243,12 @@ test("protocole de mesure : relevé sans aucune valeur, rapport par rubrique, su
 
   for (const [file, meta] of cards) {
     await page.getByLabel("Importer une image de carte grise").setInputFiles(join(DIR, file));
-    await expect(page.getByRole("region", { name: "Lecture de la carte grise" })).toBeVisible({ timeout: 60_000 });
+    const region = page.getByRole("region", { name: "Lecture de la carte grise" });
+    await expect(region).toBeVisible({ timeout: 180_000 });
     const expected = truth.vehicles[meta.vehicle!];
+    // Zone du titulaire : rien n'en paraît à l'écran, pour aucune des deux méthodes (valeurs, lectures rejetées, seconde méthode).
+    const shown = (await region.innerText()) + " " + (await region.locator("input").evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value).join(" ")));
+    for (const w of OWNER_WORDS) expect(shown, `${file} : ${w}`).not.toContain(w);
     for (const k of FIELDS) {
       const input = page.locator(`[id="cg-${k}"]`);
       const got = (await input.inputValue()).trim();
@@ -247,40 +257,157 @@ test("protocole de mesure : relevé sans aucune valeur, rapport par rubrique, su
       // L'opérateur corrige l'écran pour qu'il reproduise la carte.
       if (got !== (expected[k] ?? "")) await input.fill(expected[k] ?? "");
     }
+    // Conditions de prise de vue : listes fermées, choisies par l'opérateur.
+    await page.getByLabel("Éclairage").selectOption(meta.variant === "sombre" ? "faible" : "atelier");
+    await page.getByLabel("Format de la carte").selectOption(meta.vehicle === "clio_fni" ? "ancien" : "actuel");
     await page.getByRole("button", { name: /Enregistrer la mesure de la carte/ }).click();
   }
   await expect(page.getByTestId("cg-releve")).toHaveText(`Relevé : ${cards.length} cartes`);
 
-  // Mémoire : après dix-sept lectures, aucun moteur de lecture ne reste en vie.
+  // Mémoire : après toutes ces lectures, aucun moteur de lecture ne reste en vie.
   expect(page.workers()).toHaveLength(0);
 
   // En mode relevé : aucun véhicule créé, aucune requête d'écriture.
   expect(requests.filter((r) => r.method() !== "GET").map((r) => r.url())).toEqual([]);
+  // Le relevé reste dans l'onglet (sessionStorage), sans aucune valeur lue.
+  const stored = await page.evaluate(() => JSON.stringify(sessionStorage) + JSON.stringify(localStorage));
 
   const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Télécharger le relevé (CSV)" }).click()]);
   mkdirSync("test-results", { recursive: true });
   await download.saveAs("test-results/releve-carte-grise.csv");
   const csv = readFileSync("test-results/releve-carte-grise.csv", "utf8");
 
-  // Le relevé ne contient aucune valeur lue : ni plaque, ni VIN, ni marque, ni titulaire.
+  // Le relevé ne contient aucune valeur lue : ni plaque, ni VIN, ni marque, ni titulaire ; ni date, ni appareil.
   for (const v of Object.values(truth.vehicles)) {
-    for (const secret of [v.A, v.E, v["D.1"], v["D.2.1"], ...v.owner.flatMap((o) => o.split(" ").filter((w) => w.length > 3))]) expect(csv, secret).not.toContain(secret);
+    for (const secret of [v.A, v.E, v["D.1"], v["D.2.1"], ...v.owner.flatMap((o) => o.split(" ").filter((w) => w.length > 3))]) {
+      expect(csv, secret).not.toContain(secret);
+      expect(stored, secret).not.toContain(secret);
+    }
   }
+  expect(csv).not.toMatch(/Mozilla|Chrome|\d{4}-\d{2}-\d{2}/);
+  expect(csv.split("\n")[0]).toBe("carte;methode;rubrique;resultat;lecture;score_moteur;reserves;orientation;duree_ms;mpx;zone_titulaire;source;type;eclairage;etat;format;titulaire_repris");
 
-  const report = buildReport([csv]);
-  writeFileSync("test-results/rapport-precision-carte-grise.md", report.markdown);
-  console.log(JSON.stringify({ cartes: report.cards, ...report.total, parRubrique: Object.fromEntries(Object.entries(report.perField).map(([k, t]) => [k, `${(t as { exact: number }).exact}/${(t as { presentes: number }).presentes}`])) }));
+  const summary = (m: "physique" | "logique") => {
+    const r = buildReport([csv], { methode: m });
+    writeFileSync(`test-results/rapport-precision-carte-grise-${m}.md`, r.markdown);
+    console.log(JSON.stringify({ methode: m, cartes: r.cards, ...r.total, titulaire: r.titulaire, dureeMediane: r.markdown.match(/médiane, maximum\) \| (\d+) ms/)?.[1], parRubrique: Object.fromEntries(Object.entries(r.perField).map(([k, t]) => [k, `${(t as { exact: number }).exact}/${(t as { presentes: number }).presentes}`])) }));
+    return r;
+  };
+  const physical = summary("physique");
+  const logical = summary("logique");
 
-  // Critère bloquant : aucune valeur fausse présentée en « lecture nette ».
-  expect(report.cards).toBe(cards.length);
-  expect(report.total.fauxNette).toBe(0);
-  // Cartes nettes, quelle que soit l'orientation : lues presque entièrement.
-  const rows = csv.trim().split("\n").slice(1).map((l) => l.split(";"));
+  // Critères bloquants, pour chacune des deux méthodes : aucune valeur fausse sans alerte, aucune donnée du titulaire.
+  for (const r of [physical, logical]) {
+    expect(r.cards).toBe(cards.length);
+    expect(r.total.fauxSansAlerte, r.methode).toBe(0);
+    expect(r.titulaire, r.methode).toBe(0);
+  }
+  // L'exclusion physique de la zone du titulaire ne dégrade pas la lecture des rubriques techniques.
+  expect(physical.total.exact).toBeGreaterThanOrEqual(logical.total.exact - 2);
+  expect(physical.total.faux).toBeLessThanOrEqual(logical.total.faux);
+  // Cartes nettes, quelle que soit l'orientation : lues presque entièrement par la méthode de l'application.
+  const rows = csv.trim().split("\n").slice(1).map((l) => l.split(";")).filter((r) => r[1] === "physique");
+  console.log(JSON.stringify({ zoneTitulaireMasquee: `${physical.masquee}/${physical.cards}` }));
   cards.forEach(([file, meta], i) => {
     if (meta.variant !== "nominal" && !meta.variant.startsWith("rot")) return;
-    const mine = rows.filter((r) => r[0] === String(i + 1) && r[2] !== "vide");
-    expect(mine.filter((r) => r[2] === "exact").length / mine.length, file).toBeGreaterThanOrEqual(0.8);
+    const mine = rows.filter((r) => r[0] === String(i + 1) && r[3] !== "vide");
+    expect(mine.filter((r) => r[3] === "exact").length / mine.length, file).toBeGreaterThanOrEqual(0.8);
   });
+});
+
+test("mode relevé : absent sans « ?mesure=1 », et jamais de report dans le formulaire quand il est actif", async ({ browser }) => {
+  const page = await openPage(browser);
+  await page.goto(`/app/vehicules/new?customerId=${customerId}&mesure=oui`);
+  await scan(page, "peugeot-nominal.png");
+  await expect(page.getByRole("button", { name: "Reporter dans le formulaire" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Enregistrer la mesure/ })).toHaveCount(0);
+
+  await page.goto(`/app/vehicules/new?customerId=${customerId}&mesure=1`);
+  await scan(page, "peugeot-nominal.png");
+  await expect(page.getByRole("button", { name: /Enregistrer la mesure/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reporter dans le formulaire" })).toHaveCount(0);
+  await expect(page.locator("#make")).toHaveValue("");
+});
+
+test("masquage physique : le nom et l'adresse du titulaire n'atteignent pas le moteur de lecture", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const page = await openPage(browser);
+  // Tout ce que le moteur renvoie à la page est capté : c'est la totalité du texte qu'il a reconnu.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __moteur: string[]; Worker: typeof Worker };
+    w.__moteur = [];
+    const Native = w.Worker;
+    w.Worker = class extends Native {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.addEventListener("message", (e) => {
+          try {
+            w.__moteur.push(JSON.stringify(e.data));
+          } catch {
+            // message non sérialisable : sans texte
+          }
+        });
+      }
+    };
+  });
+  await page.goto(`/app/vehicules/new?customerId=${customerId}`);
+  const ownerOf = (file: string) => truth.vehicles[truth.images[file].vehicle!].owner.flatMap((o) => o.split(" ").filter((w) => w.length > 3));
+  const outcome: Record<string, string> = {};
+  const cards = Object.entries(truth.images).filter(([, meta]) => meta.vehicle);
+  for (const [file, meta] of cards) {
+    await page.evaluate(() => ((window as unknown as { __moteur: string[] }).__moteur = []));
+    const region = await scan(page, file);
+    const engine = (await page.evaluate(() => (window as unknown as { __moteur: string[] }).__moteur)).join("\n");
+    // Le titre du spécimen porte lui aussi le mot « TESTS » : seul le titulaire est recherché.
+    const seen = ownerOf(file).filter((w) => w !== "TESTS" && engine.includes(w));
+    // Titulaires fictifs des spécimens : les nommer dans le rapport de test ne divulgue rien.
+    outcome[file] = seen.length ? `titulaire lu par le moteur : ${seen.join(", ")}` : "titulaire non lu";
+    // Témoin : sur une carte lisible, la capture contient bien les rubriques techniques.
+    if (meta.variant === "nominal") {
+      expect(region, file).not.toBeNull();
+      // (Comparaison par booléen : en cas d'échec, le texte reconnu n'est pas recopié dans le rapport de test.)
+      expect(engine.includes(truth.vehicles[meta.vehicle!]["D.1"]), `${file} : marque absente de la capture`).toBe(true);
+      expect(engine.includes(truth.vehicles[meta.vehicle!]["D.2.1"]), `${file} : CNIT absent de la capture`).toBe(true);
+    }
+    // À l'écran, rien du titulaire, quelle que soit la photo.
+    if (region) for (const w of ownerOf(file)) expect(await region.innerText(), `${file} : ${w}`).not.toContain(w);
+    if (region) await page.getByRole("button", { name: "Ignorer et saisir manuellement" }).click();
+  }
+  console.log(JSON.stringify({ masquage: outcome }));
+  // Cartes lisibles, droites ou inclinées, adresse sur une ou plusieurs lignes, quelle que soit l'orientation : rien du titulaire n'est lu.
+  for (const [file, meta] of cards) {
+    if (["nominal", "rot90", "rot180", "rot270", "incline", "jpeg_q30", "cache"].includes(meta.variant)) expect(outcome[file], file).toBe("titulaire non lu");
+  }
+});
+
+test("photos de téléphone : HEIC non lisible, photo démesurée, photo de 48 millions de pixels", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const page = await openPage(browser);
+  await page.goto(`/app/vehicules/new?customerId=${customerId}`);
+  const input = page.getByLabel("Importer une image de carte grise");
+
+  // HEIC : Chromium ne sait pas l'ouvrir ; le message dit quoi faire, et la saisie reste possible.
+  await input.setInputFiles({ name: "IMG_0042.HEIC", mimeType: "image/heic", buffer: Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypheic"), Buffer.alloc(64)]) });
+  await expect(page.getByText("Cette photo est au format HEIC", { exact: false })).toBeVisible();
+  await expect(page.getByText("Le plus compatible", { exact: false })).toBeVisible();
+  await expect(page.locator("#make")).toBeEditable();
+
+  // 81 millions de pixels : refusée d'après son en-tête, avant tout décodage (réponse immédiate).
+  const huge = await sharp({ create: { width: 9000, height: 9000, channels: 3, background: "#fff" } }).png({ compressionLevel: 9 }).toBuffer();
+  const t0 = Date.now();
+  await input.setInputFiles({ name: "geante.png", mimeType: "image/png", buffer: huge });
+  await expect(page.getByText("Photo trop grande pour être lue sur un téléphone", { exact: false })).toBeVisible();
+  expect(Date.now() - t0).toBeLessThan(5000);
+  expect(page.workers()).toHaveLength(0);
+
+  // 48 millions de pixels (8000 × 6000), comme un téléphone récent en pleine définition : lue après réduction.
+  const big = await sharp(join(DIR, "peugeot-nominal.png")).resize(8000, 5000).extend({ bottom: 1000, background: "#b9b2a6" }).jpeg({ quality: 82 }).toBuffer();
+  await input.setInputFiles({ name: "photo-48mpx.jpg", mimeType: "image/jpeg", buffer: big });
+  await expect(page.getByRole("region", { name: "Lecture de la carte grise" })).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByLabel("A Immatriculation")).toHaveValue("AB-123-CD");
+  await expect(page.getByLabel("E VIN")).toHaveValue("VF3LBYHZPMS000001");
+  await expect.poll(() => page.workers().length).toBe(0);
+  console.log(JSON.stringify({ photo48Mpx: `${(big.length / 1e6).toFixed(1)} Mo` }));
 });
 
 test("photo sans carte grise, fichier qui n'est pas une image, lecture annulée : la saisie manuelle reste entière", async ({ browser }) => {
@@ -340,7 +467,66 @@ test("politique de sécurité du contenu : présente et respectée sur les pages
     expect(await pageViolations(page), path).toEqual([]);
   }
   expect(seen.csp).toEqual([]);
-  // Le script du moteur de lecture porte la même politique : elle s'applique au worker.
+  // Le script du moteur de lecture porte sa propre politique, plus étroite : elle s'applique au worker.
   const worker = await page.request.get("/ocr/worker.min.js");
-  expect(worker.headers()["content-security-policy"]).toContain("connect-src 'self'");
+  expect(worker.headers()["content-security-policy"]).toBe("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  expect(worker.headers()["cross-origin-resource-policy"]).toBe("same-origin");
+});
+
+/** Injection type d'une faille XSS : un gestionnaire d'événement en ligne. Rend vrai s'il s'est exécuté. */
+async function injectedScriptRuns(page: Page): Promise<boolean> {
+  return page.evaluate(async () => {
+    const w = window as unknown as { __xss?: number };
+    delete w.__xss;
+    const holder = document.createElement("div");
+    holder.innerHTML = '<img src="/image-introuvable.png" onerror="window.__xss = 1">';
+    document.body.append(holder);
+    await new Promise((r) => setTimeout(r, 1000));
+    holder.remove();
+    return w.__xss === 1;
+  });
+}
+const scriptSrc = (csp: string | undefined) => (csp ?? "").split("; ").find((d) => d.startsWith("script-src")) ?? "";
+const loadedAt = (page: Page) => page.evaluate(() => new URL((performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).name).pathname);
+
+test("politique à nonce : un script injecté ne s'exécute pas, sur l'application comme sur les pages publiques", async ({ browser }) => {
+  const page = await openPage(browser);
+  const nonces = new Set<string>();
+  for (const path of [`/app/vehicules/new?customerId=${customerId}`, "/app/atelier", "/app/atelier"]) {
+    const res = await page.goto(path);
+    const directive = scriptSrc(res?.headers()["content-security-policy"]);
+    expect(directive, path).toMatch(/^script-src 'self' 'nonce-[A-Za-z0-9+/=]{20,}' 'strict-dynamic'$/);
+    nonces.add(directive);
+    expect(res?.headers()["cross-origin-opener-policy"]).toBe("same-origin");
+    expect(await injectedScriptRuns(page), path).toBe(false);
+  }
+  // Un nonce neuf à chaque requête.
+  expect(nonces.size).toBe(3);
+
+  // Pages publiques, sans session : même protection.
+  const visitor = await (await browser.newContext()).newPage();
+  for (const path of ["/", "/login", "/register"]) {
+    const res = await visitor.goto(path);
+    expect(scriptSrc(res?.headers()["content-security-policy"]), path).toMatch(/'nonce-[A-Za-z0-9+/=]{20,}' 'strict-dynamic'$/);
+    expect(await injectedScriptRuns(visitor), path).toBe(false);
+  }
+
+  // Mentions légales, rendues à l'avance : pas de nonce possible. Témoin que l'injection de test s'exécute bien sans la protection.
+  const legal = await visitor.goto("/cgu");
+  expect(scriptSrc(legal?.headers()["content-security-policy"])).toBe("script-src 'self' 'unsafe-inline'");
+  expect(await injectedScriptRuns(visitor)).toBe(true);
+
+  // Navigation interne depuis une page statique : la page d'arrivée est rechargée pour passer sous la politique stricte.
+  await visitor.goto("/cgu");
+  await visitor.locator('header a[href="/login"]').first().click();
+  await expect(visitor).toHaveURL(/\/login/);
+  await expect.poll(() => loadedAt(visitor).catch(() => "")).toBe("/login");
+  await expect(visitor.getByLabel("Email")).toBeVisible();
+  expect(await injectedScriptRuns(visitor)).toBe(false);
+
+  // Adresse inconnue : politique stricte aussi, et la page d'erreur reste lisible.
+  const missing = await visitor.goto("/page-qui-n-existe-pas");
+  expect(missing?.status()).toBe(404);
+  expect(scriptSrc(missing?.headers()["content-security-policy"])).toContain("'nonce-");
+  await expect(visitor.locator("body")).toContainText(/404|introuvable/i);
 });

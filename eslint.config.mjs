@@ -14,6 +14,9 @@ const eslintConfig = defineConfig([
     "next-env.d.ts",
     // Moteur OCR tiers copié depuis node_modules (scripts/copier-ocr.mjs).
     "public/ocr/**",
+    // Rapports et traces de Playwright (générés, ignorés par git).
+    "playwright-report/**",
+    "test-results/**",
   ]),
 ]);
 

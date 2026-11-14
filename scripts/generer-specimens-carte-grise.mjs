@@ -5,8 +5,10 @@
  * disposition reprend seulement les rubriques (A, B, C.1, D.1…).
  *
  * Variantes : orientation, flou, basse résolution, contraste et bruit,
- * compression JPEG, reflet, rubriques masquées, légère inclinaison, et une
- * image sans document (échec attendu).
+ * compression JPEG, reflet, rubriques masquées, légère inclinaison, faible
+ * lumière, prise de vue en biais, zone du titulaire couverte par un cache,
+ * et une image sans document (échec attendu). Un quatrième véhicule porte une
+ * immatriculation à l'ancien format et une adresse sur plusieurs lignes.
  *
  *   node scripts/generer-specimens-carte-grise.mjs
  * Sortie : tests/fixtures/carte-grise/*.png|jpg et attendu.json (valeurs de référence).
@@ -19,6 +21,7 @@ const OUT = join(process.cwd(), "tests", "fixtures", "carte-grise");
 mkdirSync(OUT, { recursive: true });
 
 // Titulaires fictifs : ces valeurs ne doivent jamais apparaître dans une extraction.
+// (Aucun mot d'une adresse ne doit figurer aussi dans le titre du spécimen : les tests cherchent ces mots dans ce que lit le moteur.)
 const VEHICLES = {
   peugeot: {
     A: "AB-123-CD", B: "12/03/2021", I: "05/06/2023", D1: "PEUGEOT", D2: "MLBYHZR", D21: "M10PGTVP0025671", D3: "308",
@@ -34,6 +37,12 @@ const VEHICLES = {
     A: "KL-789-MN", B: "15/09/2022", I: "15/09/2022", D1: "TESLA", D2: "3", D21: "M10TSLVP0001E01", D3: "MODEL 3",
     E: "LRW3E7EK0NC000003", F1: "2232", F2: "2232", J1: "VP", K: "e4*2007/46*1293*14", P1: "", P2: "208", P3: "EL", P6: "10", V7: "0",
     C1: "PETIT CLAIRE", C3: "7 IMPASSE DES TESTS 76600 LE HAVRE",
+  },
+  // Ancien format d'immatriculation (avant 2009), adresse du titulaire sur trois lignes dont deux sans code.
+  clio_fni: {
+    A: "1234 AB 76", B: "14/05/2006", I: "02/09/2019", D1: "RENAULT", D2: "CR4J7F", D21: "MRE1432K7583", D3: "CLIO",
+    E: "VF1CR4J7F36000004", F1: "1585", F2: "1585", J1: "VP", K: "e2*2001/116*0327*08", P1: "1461", P2: "63", P3: "GO", P6: "4", V7: "117",
+    C1: "BERNARD LUCIE", C3: ["18 CHEMIN DU VERGER", "RESIDENCE DES EXEMPLES", "76130 MONT SAINT AIGNAN"],
   },
 };
 
@@ -56,7 +65,7 @@ function html(v) {
     <div class="cols">
       <div class="col">
         ${row("A", v.A)}${row("B", v.B)}
-        <div class="owner">${row("C.1", v.C1)}${row("C.3", v.C3)}${row("C.4.1", "1")}</div>
+        <div class="owner">${row("C.1", v.C1)}${[].concat(v.C3).map((l, i) => row(i ? "" : "C.3", l)).join("")}${row("C.4.1", "1")}</div>
         ${row("I", v.I)}${row("J.1", v.J1)}${row("K", v.K)}${row("F.1", v.F1)}${row("F.2", v.F2)}
       </div>
       <div class="col">
@@ -81,7 +90,14 @@ const VARIANTS = {
   jpeg_q30: { type: "jpeg", quality: 0.3 },
   reflet: { type: "png", glare: true },
   masque: { type: "png", mask: true },
+  // Atelier mal éclairé : image sombre, peu contrastée, bruit de capteur.
+  sombre: { type: "jpeg", quality: 0.8, filter: "brightness(0.34) contrast(0.85)", noise: 24 },
+  // Téléphone tenu en biais au-dessus de la carte.
+  perspective: { type: "jpeg", quality: 0.9, perspective: "perspective(2600px) rotateX(13deg) rotateY(-8deg) rotateZ(1.5deg)" },
+  // Nom et adresse couverts par un cache (carton, main) avant la photo.
+  cache: { type: "png", cache: true },
 };
+const OTHER_VARIANTS = { clio_fni: ["nominal", "incline", "sombre"] };
 
 const TRANSFORM = `async ({ src, o, seed }) => {
   const img = new Image(); img.src = src; await img.decode();
@@ -110,6 +126,10 @@ const TRANSFORM = `async ({ src, o, seed }) => {
     g.addColorStop(0, 'rgba(255,255,255,0.97)'); g.addColorStop(1, 'rgba(255,255,255,0)');
     x.fillStyle = g; x.fillRect(0, 0, cw, ch);
   }
+  if (o.cache) {
+    x.fillStyle = '#6b5a45';
+    x.fillRect(120, 238, 640, 150);
+  }
   if (o.mask) {
     // Doigt ou étiquette sur le VIN (E) et la puissance (P.2).
     x.fillStyle = '#2a2420';
@@ -127,9 +147,21 @@ for (const [name, v] of Object.entries(VEHICLES)) {
   await page.setContent(html(v));
   const base = await page.locator(".doc").screenshot({ type: "png" });
   const src = `data:image/png;base64,${base.toString("base64")}`;
-  const variants = name === "peugeot" ? Object.entries(VARIANTS) : [["nominal", VARIANTS.nominal], ["rot180", VARIANTS.rot180], ["flou", VARIANTS.flou]];
+  const variants = name === "peugeot" ? Object.entries(VARIANTS) : (OTHER_VARIANTS[name] ?? ["nominal", "rot180", "flou"]).map((k) => [k, VARIANTS[k]]);
   for (const [variant, o] of variants) {
-    const url = await page.evaluate(`(${TRANSFORM})(${JSON.stringify({ src, o, seed: seed++ })})`);
+    let from = src;
+    if (o.perspective) {
+      // Vue en biais : la carte est déformée par le navigateur, sur un fond de table.
+      await page.setViewportSize({ width: 1900, height: 1250 });
+      await page.evaluate((t) => {
+        document.body.style.cssText = "margin:0;padding:120px 150px;background:#b9b2a6";
+        document.querySelector(".doc").style.transform = t;
+      }, o.perspective);
+      from = `data:image/png;base64,${(await page.screenshot({ type: "png" })).toString("base64")}`;
+      await page.setViewportSize({ width: 1600, height: 1000 });
+      await page.setContent(html(v));
+    }
+    const url = await page.evaluate(`(${TRANSFORM})(${JSON.stringify({ src: from, o, seed: seed++ })})`);
     const ext = o.type === "jpeg" ? "jpg" : "png";
     const file = `${name}-${variant}.${ext}`;
     writeFileSync(join(OUT, file), Buffer.from(url.split(",")[1], "base64"));
@@ -143,7 +175,7 @@ truth["aucun-document.png"] = { vehicle: null, variant: "aucun_document", masked
 await browser.close();
 
 const expected = Object.fromEntries(
-  Object.entries(VEHICLES).map(([k, v]) => [k, { A: v.A, B: v.B, "D.1": v.D1, "D.2": v.D2, "D.2.1": v.D21, "D.3": v.D3, E: v.E, "P.1": v.P1, "P.2": v.P2, "P.3": v.P3, "P.6": v.P6, owner: [v.C1, v.C3] }]),
+  Object.entries(VEHICLES).map(([k, v]) => [k, { A: v.A, B: v.B, "D.1": v.D1, "D.2": v.D2, "D.2.1": v.D21, "D.3": v.D3, E: v.E, "P.1": v.P1, "P.2": v.P2, "P.3": v.P3, "P.6": v.P6, owner: [v.C1, ...[].concat(v.C3)] }]),
 );
 writeFileSync(join(OUT, "attendu.json"), JSON.stringify({ vehicles: expected, images: truth }, null, 2) + "\n");
 console.log(`${Object.keys(truth).length} images générées dans ${OUT}`);

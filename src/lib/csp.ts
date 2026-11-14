@@ -8,24 +8,35 @@ function storageOrigin(env: NodeJS.ProcessEnv): string {
   }
 }
 
+import { type CspKind } from "./csp-paths";
+
+export { cspKind, isStrictPath, STATIC_PAGES, type CspKind } from "./csp-paths";
+
 /**
- * Politique de sécurité du contenu, calculée à l'exécution (le stockage dépend
- * de l'environnement). Elle s'applique aussi au script du moteur de lecture
- * de carte grise (/ocr/worker.min.js), donc au worker lui-même :
+ * Politique de sécurité du contenu, calculée à l'exécution (le stockage dépend de l'environnement).
  *
- * - `connect-src 'self'` : aucun script, pas même une dépendance compromise,
- *   ne peut envoyer une donnée (ou la photo d'une carte grise) vers un autre
- *   serveur que GarageFlow ;
- * - `'wasm-unsafe-eval'` : compilation du moteur WebAssembly, sans autoriser `eval` ;
- * - `'unsafe-inline'` : scripts d'amorçage de Next. Une politique à nonce
- *   imposerait le rendu dynamique de toutes les pages, y compris l'accueil.
+ * - `connect-src 'self'` : aucun script, pas même une dépendance compromise, ne peut envoyer une donnée (ou la
+ *   photo d'une carte grise) vers un autre serveur que GarageFlow ;
+ * - `'wasm-unsafe-eval'` : compilation du moteur WebAssembly, dans le worker seulement, sans autoriser `eval` ;
+ * - `style-src 'unsafe-inline'` : quelques attributs `style` de l'application. Une feuille de style injectée ne
+ *   peut rien charger hors de GarageFlow (`img-src`, `font-src`), ce qui lui retire son canal de sortie.
  */
-export function contentSecurityPolicy(env: NodeJS.ProcessEnv = process.env): string {
+export function contentSecurityPolicy(env: NodeJS.ProcessEnv = process.env, options: { kind?: CspKind; nonce?: string } = {}): string {
   const dev = env.NODE_ENV === "development";
+  const kind = options.kind ?? "statique";
+  if (kind === "moteur") {
+    return ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "connect-src 'self'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"].join("; ");
+  }
+  if (kind === "stricte" && !options.nonce) throw new Error("politique stricte : nonce manquant");
   const storage = storageOrigin(env);
+  const scripts =
+    kind === "stricte"
+      ? // 'strict-dynamic' : les modules que charge un script autorisé le sont aussi ; 'self' ne sert qu'aux navigateurs qui l'ignorent.
+        `script-src 'self' 'nonce-${options.nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`
+      : `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""}`;
   return [
     "default-src 'self'",
-    `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${dev ? " 'unsafe-eval'" : ""}`,
+    scripts,
     "style-src 'self' 'unsafe-inline'",
     `img-src 'self' data: blob:${storage ? ` ${storage}` : ""}`,
     "font-src 'self' data:",

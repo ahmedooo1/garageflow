@@ -51,7 +51,10 @@ export const FLAG_LABELS: Record<FieldFlag, string> = {
 
 export type ExtractedField = {
   value: string;
-  /** Confiance du moteur, de 0 à 100 : la plus faible des mots de la valeur. Mesure la netteté de la lecture, pas son exactitude. */
+  /**
+   * Score interne du moteur de lecture (0 à 100), le plus faible des mots de la valeur. Ce n'est pas une
+   * probabilité d'exactitude ni une mesure de netteté de la photo : il n'est pas affiché à l'utilisateur.
+   */
   confidence: number;
   flags: FieldFlag[];
 };
@@ -67,17 +70,23 @@ export type CarteGriseExtraction = {
   score: number;
 };
 
-/** Identifiants du véhicule : toujours confirmés un par un, quelle que soit la netteté de la lecture. */
+/** Identifiants du véhicule : toujours confirmés un par un par l'utilisateur, avec ou sans alerte du logiciel. */
 export const CRITICAL_FIELDS: readonly CarteGriseField[] = ["A", "E"];
 
 /**
- * Netteté de la lecture. « nette » : confiance d'au moins 85 % et aucune
- * réserve. Ce n'est pas une garantie d'exactitude : un caractère peut être
- * lu nettement et à tort. Seule la comparaison avec la carte fait foi.
+ * Seuil du score interne du moteur en dessous duquel une lecture est « à contrôler ». Valeur choisie par prudence,
+ * non étalonnée : le rapport du protocole donne l'exactitude observée par tranche de score, pour la réviser.
  */
-export function readingLevel(m: ExtractedField | undefined): "nette" | "incertaine" | "non_lu" {
+export const ENGINE_SCORE_FLOOR = 85;
+
+/**
+ * Tri des lectures pour l'écran de vérification. « sans_alerte » : le logiciel n'a relevé aucune anomalie
+ * (score du moteur au-dessus du seuil, aucune réserve). Ce n'est ni une mesure de la qualité de la photo,
+ * ni une probabilité, ni une garantie : une valeur peut être fausse sans aucune alerte.
+ */
+export function readingLevel(m: ExtractedField | undefined): "sans_alerte" | "a_controler" | "non_lu" {
   if (!m) return "non_lu";
-  return m.confidence >= 85 && m.flags.length === 0 ? "nette" : "incertaine";
+  return m.confidence >= ENGINE_SCORE_FLOOR && m.flags.length === 0 ? "sans_alerte" : "a_controler";
 }
 
 /** Rubriques connues mais non retenues : elles terminent la valeur précédente et sont ignorées. */
@@ -109,6 +118,12 @@ function classify(text: string): Token {
   const code = normalizeCode(t);
   const exact = code !== null && code === t;
   return { code, exact, dotted: exact && t.includes("."), codeLike: code !== null || (t.length <= 6 && CODE_LIKE.test(t)) };
+}
+
+/** Code de rubrique reconnu dans un mot, et s'il fait partie des rubriques retenues (pour la localisation avant lecture). */
+export function rubriqueOf(text: string): { code: string | null; kept: boolean } {
+  const code = normalizeCode(text);
+  return { code, kept: code !== null && KEPT.has(code) };
 }
 
 /** `code` vaut « ? » pour un code illisible : ses mots ne sont rattachés à aucune rubrique. */

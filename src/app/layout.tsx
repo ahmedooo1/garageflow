@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { StrictDocument } from "@/components/strict-document";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -20,7 +21,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="fr" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}</body>
+      <body className="min-h-full flex flex-col">
+        <StrictDocument />
+        {children}
+      </body>
     </html>
   );
 }

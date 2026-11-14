@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { contentSecurityPolicy } from "@/lib/csp";
+import { contentSecurityPolicy, cspKind } from "@/lib/csp";
 
 const SESSION_COOKIE = "gf_session";
 
@@ -20,8 +20,25 @@ export function proxy(request: NextRequest) {
     return NextResponse.redirect(url);
   }
 
-  const response = NextResponse.next();
-  response.headers.set("Content-Security-Policy", contentSecurityPolicy());
+  const kind = cspKind(pathname);
+  let response: NextResponse;
+  let policy: string;
+  if (kind === "stricte") {
+    // Un nonce par requête : Next le lit dans l'en-tête de la requête et le pose sur ses propres scripts.
+    const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
+    policy = contentSecurityPolicy(process.env, { kind, nonce });
+    const headers = new Headers(request.headers);
+    headers.set("x-nonce", nonce);
+    headers.set("Content-Security-Policy", policy);
+    response = NextResponse.next({ request: { headers } });
+  } else {
+    policy = contentSecurityPolicy(process.env, { kind });
+    response = NextResponse.next();
+  }
+  response.headers.set("Content-Security-Policy", policy);
+  // Aucune autre fenêtre, même ouverte par l'application, ne garde de référence vers celle-ci.
+  response.headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  if (kind === "moteur") response.headers.set("Cross-Origin-Resource-Policy", "same-origin");
   response.headers.set("X-Frame-Options", "DENY");
   response.headers.set("X-Content-Type-Options", "nosniff");
   response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");

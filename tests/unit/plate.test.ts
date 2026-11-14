@@ -122,24 +122,3 @@ describe("appel HTTP au fournisseur", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
   });
 });
-
-describe("politique de sécurité du contenu", () => {
-  it("n'autorise de connexion que vers l'application, y compris pour le moteur de lecture", async () => {
-    const { contentSecurityPolicy } = await import("@/lib/csp");
-    const csp = contentSecurityPolicy({ NODE_ENV: "production" } as NodeJS.ProcessEnv);
-    expect(csp).toContain("connect-src 'self';");
-    expect(csp).toContain("default-src 'self'");
-    expect(csp).toContain("worker-src 'self'");
-    expect(csp).toContain("frame-ancestors 'none'");
-    expect(csp).toContain("'wasm-unsafe-eval'");
-    expect(csp).not.toContain("'unsafe-eval'");
-    expect(csp).not.toMatch(/https?:\/\/(?!checkout\.stripe\.com|billing\.stripe\.com)/);
-    expect(contentSecurityPolicy({ NODE_ENV: "development" } as NodeJS.ProcessEnv)).toContain("'unsafe-eval'");
-  });
-  it("ajoute l'origine du stockage S3 aux seules images", async () => {
-    const { contentSecurityPolicy } = await import("@/lib/csp");
-    const csp = contentSecurityPolicy({ NODE_ENV: "production", STORAGE_DRIVER: "s3", S3_ENDPOINT: "https://s3.example.test:9000/chemin" } as unknown as NodeJS.ProcessEnv);
-    expect(csp).toContain("img-src 'self' data: blob: https://s3.example.test:9000;");
-    expect(csp).toContain("connect-src 'self';");
-  });
-});

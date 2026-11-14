@@ -52,13 +52,13 @@ describe("lecture réelle des spécimens", () => {
     expect(ex.fields.A?.value).toBe("AB-123-CD");
   }, 60_000);
 
-  it("autres véhicules : aucune valeur fausse en « lecture nette »", async () => {
+  it("autres véhicules : aucune valeur fausse sans alerte", async () => {
     for (const file of ["renault-nominal.png", "tesla-nominal.png"]) {
       const t = truth.vehicles[truth.images[file].vehicle!];
       const ex = await read(file);
       expect(ex.score, file).toBeGreaterThanOrEqual(8);
       for (const [k, f] of Object.entries(ex.fields)) {
-        if (readingLevel(f) === "nette") expect(f.value, `${file} ${k}`).toBe(t[k]);
+        if (readingLevel(f) === "sans_alerte") expect(f.value, `${file} ${k}`).toBe(t[k]);
       }
     }
   }, 120_000);

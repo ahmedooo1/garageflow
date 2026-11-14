@@ -1,6 +1,13 @@
 import type { NextConfig } from "next";
 
+/*
+ * Essais sur téléphone par le réseau local (scripts/essais-carte-grise.mjs) :
+ * le serveur de développement n'accepte que les adresses que ce script lui donne.
+ */
+const essais = process.env.ESSAIS_ORIGINES?.split(",").filter(Boolean);
+
 const nextConfig: NextConfig = {
+  ...(essais?.length ? { allowedDevOrigins: essais } : {}),
   images: {
     /*
      * Les aperçus de la page d'accueil sont des copies d'écran : de larges

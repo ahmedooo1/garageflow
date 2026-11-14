@@ -1,6 +1,7 @@
 # Lecture de la carte grise sur l'appareil (phase 1)
 
-Branche `feature/identification-plaque`, 5 novembre 2026, revue et durcie le 11 novembre (section 8). Rien n'a été fusionné, déployé ni acheté. La recherche payante par plaque reste
+Branche `feature/identification-plaque`, 5 novembre 2026, revue et durcie le 11 novembre (section 8), renforcée le 14 novembre avant
+les essais sur cartes réelles (section 9, qui fait foi quand elle contredit une section antérieure). Rien n'a été fusionné, déployé ni acheté. La recherche payante par plaque reste
 désactivée (`PLATE_LOOKUP_PROVIDER` vide).
 
 ## 1. Ce que fait la fonction
@@ -13,15 +14,16 @@ Dans « Nouveau véhicule » et « Modifier le véhicule », le bloc **Lire la c
 La lecture se fait dans le navigateur. L'écran de vérification montre, rubrique par rubrique :
 
 - la valeur lue, **modifiable** ;
-- la netteté de la lecture : **Lecture nette** ou **Lecture incertaine**, avec un pourcentage et les réserves éventuelles (« O/0 ou I/1
-  possibles », « trouvé hors de sa rubrique », « VIN et marque ne concordent pas »…) ;
+- sous chaque valeur lue, soit « Lu par le logiciel, à comparer avec la carte », soit **À contrôler** avec la raison (« O/0 ou I/1
+  possibles », « trouvé hors de sa rubrique », « VIN et marque ne concordent pas », « lecture hésitante »…). Aucun pourcentage ni
+  score n'est affiché (section 9.3) ;
 - pour une lecture écartée par la validation : la lecture telle quelle et la raison du rejet. Le champ reste vide, à saisir.
 
-L'écran précise que le pourcentage mesure la netteté, pas l'exactitude, et que seule la carte fait foi. Le bouton **Reporter dans le
+L'écran précise que l'absence d'alerte n'est pas une garantie, et que seule la carte fait foi. Le bouton **Reporter dans le
 formulaire** reste inactif tant que :
 
-- l'immatriculation et le VIN ne sont pas cochés « Vérifié sur la carte », même lus nettement ;
-- chaque lecture incertaine n'est pas cochée, corrigée ou vidée ;
+- l'immatriculation et le VIN ne sont pas cochés « Vérifié sur la carte (obligatoire) », même lus sans alerte ;
+- chaque lecture « à contrôler » n'est pas cochée, corrigée ou vidée ;
 - une valeur saisie est invalide.
 
 Une valeur retapée par l'utilisateur vaut vérification. Après le report, tous les champs restent modifiables, l'enregistrement est l'action
@@ -111,8 +113,8 @@ plus longues : non mesuré.** Le premier usage charge environ 4,6 Mo : moteur de
 - **VIN mal segmenté** : sur la Tesla nette, le moteur lit 19 caractères au lieu de 17. Le VIN est alors laissé vide plutôt que deviné.
   Sur la Peugeot, le code « E » n'est pas lu, mais le VIN est retrouvé à sa forme (« trouvé hors rubrique », donc à vérifier).
 - **Marque** : une marque absente de la liste interne (environ 70 marques) est proposée « à vérifier ».
-- **Formats d'image** : JPEG et PNG vérifiés. WebP non testé ; HEIC (iPhone) dépend du navigateur : non vérifié. Le format le plus courant à la prise
-  de vue directe dans le navigateur est JPEG.
+- **Formats d'image** : JPEG et PNG vérifiés. WebP non testé. HEIC (iPhone) : lu par Safari, pas par Chrome ni Firefox ; dans ce cas un
+  message dit quoi faire (section 9.5). Le format le plus courant à la prise de vue directe dans le navigateur est JPEG.
 - **Orientation** : quatre orientations essayées au plus, puis un dernier essai avec contraste renforcé. Une photo très dégradée peut
   donc demander jusqu'à cinq lectures.
 
@@ -168,6 +170,11 @@ node scripts/generer-specimens-carte-grise.mjs        # régénère les spécime
 | `src/lib/vin.ts` | Validation du VIN, cohérence avec la marque |
 | `src/lib/csp.ts` | Politique de sécurité du contenu |
 | `src/lib/carte-grise-mesure.ts`, `scripts/rapport-precision-carte-grise.mjs` | Relevé du protocole et rapport par rubrique |
+| `src/lib/carte-grise-zones.ts` | Masquage physique de la zone du titulaire (géométrie seule) |
+| `src/lib/image-size.ts` | Dimensions d'une image lues dans son en-tête, HEIC |
+| `src/lib/csp-paths.ts`, `src/components/strict-document.tsx` | Politique à nonce, rechargement après une page statique |
+| `scripts/essais-carte-grise.mjs` | Application de test sur un ordinateur de l'atelier, pour les téléphones du Wi-Fi |
+| `docs/PROCEDURE_ESSAIS_CARTES_GRISES.md` | Procédure pas à pas des essais réels |
 
 ## 8. Revue avant fusion (11 novembre 2026)
 
@@ -206,8 +213,8 @@ rubrique lu approximativement signalé, VIN ou plaque trouvés hors de leur rubr
 
 ### 8.3 Limites qui restent
 
-- **`'unsafe-inline'` dans `script-src`** : nécessaire aux scripts d'amorçage de Next sans nonce. Une CSP à nonce imposerait le rendu
-  dynamique de toutes les pages. `connect-src 'self'` limite quand même où une donnée peut partir. À revoir si l'accueil peut devenir dynamique.
+- **`'unsafe-inline'` dans `script-src`** : levé le 14 novembre par une politique à nonce (section 9.2). L'hypothèse d'origine était
+  fausse : presque toutes les pages étaient déjà rendues à chaque requête.
 - **En-têtes du serveur web de production (nginx) non vus** : s'il ajoute sa propre CSP, la plus stricte des deux s'applique.
 - **Cartes réelles** : la disposition exacte des rubriques et de la zone du titulaire n'a pas été observée. Les protections de la zone C
   sont testées sur des cas construits, pas sur de vraies cartes : c'est un critère bloquant du protocole.
@@ -217,3 +224,125 @@ rubrique lu approximativement signalé, VIN ou plaque trouvés hors de leur rubr
 - **Fichiers du moteur** : revalidés à chaque lecture (réponse 304), sans mise en cache longue.
 - **Erreur d'un seul caractère** dans un VIN européen ou un CNIT, lue nettement : indétectable par le logiciel (pas de clé de contrôle
   obligatoire en Europe). D'où la confirmation obligatoire, qui reste un contrôle humain.
+
+## 9. Renforcement avant les essais réels (14 novembre 2026)
+
+Rien n'a été fusionné, déployé ni activé. Aucun service payant n'est utilisé.
+
+### 9.1 Masquage physique de la zone du titulaire
+
+**Question** : peut-on empêcher le nom et l'adresse d'atteindre le moteur de lecture, plutôt que de les écarter après lecture, sans
+perdre de rubriques techniques ?
+
+**Méthode retenue (par défaut)**, dans `src/lib/carte-grise-zones.ts` et `src/lib/carte-grise-ocr.ts` :
+
+1. Le moteur **localise** les mots de la photo sans les lire (boîtes et nombre de caractères seulement). Une inclinaison de quelques
+   degrés est mesurée sur les lignes de base et corrigée.
+2. Seuls les **candidats codes** sont lus : premier mot d'une ligne ou d'une colonne, six caractères au plus, aligné en colonne avec au
+   moins deux autres. Le mot qui suit un code, sa valeur, n'est pas lu à cette étape.
+3. Les valeurs des rubriques **C** (C.1, C.3, C.4.1…), leurs lignes de suite (adresse sur plusieurs lignes, trois au plus) et les codes
+   illisibles qui les jouxtent dans leur colonne sont **recouverts** de la couleur du fond environnant. La carte ainsi masquée est lue.
+4. L'analyse écarte ensuite la zone du titulaire comme avant : les deux protections se cumulent.
+5. Si aucune rubrique du titulaire n'est localisée, l'essai n'est pas lu. La carte n'est lue en entier qu'en dernier recours, si aucun
+   essai masqué n'a donné au moins six rubriques ; le relevé l'indique (`zone_titulaire = non_localisee`).
+
+**Mesure** (E2E, build de production, 23 spécimens dont 6 nouveaux : faible lumière, prise de biais, cache sur le titulaire, carte à
+l'ancien format avec adresse sur trois lignes, nette, inclinée et sombre) :
+
+| | Méthode physique (par défaut) | Méthode logique (avant) |
+| --- | --- | --- |
+| Rubriques exactes | **230 / 250** | 228 / 250 |
+| Fausses (toutes signalées « à contrôler ») | 3 | 4 |
+| Fausses sans alerte | 0 | 0 |
+| Titulaire repris à l'écran | 0 | 0 |
+| Zone du titulaire recouverte avant lecture | 22 cartes sur 23 | sans objet |
+| Durée médiane par carte (serveur de test) | 1,0 s | 0,6 s |
+
+**Preuve que le titulaire n'atteint pas le moteur** : un test E2E capte tout ce que le moteur renvoie à la page (le texte reconnu, à
+toutes les étapes et pour tous les essais d'orientation) et y cherche les mots du titulaire. Résultat : absent pour 22 spécimens sur 23,
+dont toutes les cartes lisibles, droites, tournées, inclinées, compressées, couvertes d'un cache, et l'adresse sur plusieurs lignes.
+
+**Limite mesurée** : sur la photo très sombre, aucun code du titulaire n'est reconnu ; la carte est lue en entier en dernier recours et
+seule l'analyse écarte le titulaire, comme avant. Le relevé des essais réels dira combien de cartes sont dans ce cas.
+
+**Option sans logiciel**, recommandée pendant les essais et proposée dans la procédure : un cache en carton posé sur le nom et l'adresse
+avant la photo. Le spécimen « cache » montre que la lecture technique n'en souffre pas (11 rubriques sur 11).
+
+Deux défauts trouvés par ces tests et corrigés : le masque blanc empêchait toute lecture sur une photo sombre (le moteur ne lisait plus
+un seul mot) ; un code C.1 non localisé laissait passer la ligne du nom.
+
+### 9.2 Politique de sécurité du contenu : nonce et canaux de sortie
+
+**Constat** : le 11 novembre, `'unsafe-inline'` avait été gardé en supposant que le rendu à chaque requête de toutes les pages était
+nécessaire. Vérification faite (`next build`), toutes les pages le sont déjà, sauf les deux pages de mentions légales.
+
+**Politique appliquée** (`src/lib/csp.ts`, `src/lib/csp-paths.ts`, `src/proxy.ts`) :
+
+| Pages | `script-src` | Pourquoi |
+| --- | --- | --- |
+| Toutes, sauf deux (application, console, accueil, connexion, validation client, erreurs) | `'self' 'nonce-…' 'strict-dynamic'` | Nonce aléatoire de 144 bits par requête, posé par Next sur ses scripts. Un script injecté ne s'exécute pas. |
+| `/cgu`, `/confidentialite` (rendues à l'avance) | `'self' 'unsafe-inline'` | Pas de nonce possible ; aucune donnée de garage. Après une navigation interne vers une autre page, celle-ci est rechargée pour passer sous la politique stricte. |
+| `/ocr/*` (moteur de lecture) | `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'` | La politique d'un worker est celle de son script. `'wasm-unsafe-eval'` n'existe plus que là. |
+
+S'y ajoutent `Cross-Origin-Opener-Policy: same-origin` (ignoré par les navigateurs en http, appliqué en HTTPS) et, pour le moteur,
+`Cross-Origin-Resource-Policy: same-origin`.
+
+**Preuves (E2E)** : une injection de type XSS (`<img onerror>`) ne s'exécute pas sur la page de lecture, l'atelier, l'accueil, la
+connexion et l'inscription ; elle s'exécute sur `/cgu` (témoin : le test détecte bien une exécution). Nonce différent à chaque requête.
+Navigation `/cgu` vers `/login` : rechargement, puis injection bloquée. Aucune violation de politique sur 11 pages ni pendant la lecture.
+
+**Canaux d'exfiltration** (comment une donnée lue sur la carte pourrait sortir, si un script malveillant s'exécutait quand même) :
+
+| Canal | État |
+| --- | --- |
+| `fetch`, XHR, WebSocket, `sendBeacon`, EventSource | Bloqués hors de GarageFlow : `connect-src 'self'`, page et worker. |
+| Images, polices, médias, cadres, objets | Bloqués hors de GarageFlow (`img-src`, `font-src`, `media-src`, `frame-src 'none'`, `object-src 'none'`) ; S3 seulement pour les images si configuré. |
+| Envoi de formulaire | Limité à GarageFlow et aux pages de paiement Stripe (`form-action`). |
+| Script ou module tiers | Bloqué : nonce et `'strict-dynamic'` ; le worker ne charge que `/ocr/`. |
+| Feuille de style injectée | `style-src 'unsafe-inline'` reste (attributs `style` de l'application) ; sans `img-src` ni `font-src` externes, elle n'a pas de canal de sortie. |
+| Navigation de la page (`location`, `window.open`, lien) | **Non bloquée par une CSP** (`navigate-to` n'existe dans aucun navigateur). Seul rempart : qu'aucun script étranger ne s'exécute, d'où le nonce. |
+| Préchargement DNS | Non maîtrisé par la CSP ; ne transporte qu'un nom de domaine. |
+| Dépendance compromise (tesseract.js) | Exécutée avec les droits de la page ; version figée (7.0.0), fichier de verrouillage avec empreintes, servie par GarageFlow. Les canaux ci-dessus restent fermés pour elle aussi. |
+
+Non fait, à envisager : Trusted Types (demande de revoir le rendu de certaines bibliothèques) ; en-têtes du serveur web de production
+(nginx) non vus : s'il ajoute sa propre CSP, la plus stricte des deux s'applique.
+
+### 9.3 Scores du moteur : plus de « lecture nette », plus de pourcentage
+
+Le score du moteur n'est ni une mesure de la netteté de la photo, ni une probabilité d'exactitude. Il n'est plus affiché :
+
+- sous chaque valeur : « Lu par le logiciel, à comparer avec la carte », ou **À contrôler** avec la raison (« O/0 ou I/1 possibles »,
+  « lecture hésitante »…) ;
+- en tête : « Une lecture automatique peut se tromper, y compris quand le logiciel ne signale rien : l'absence d'alerte n'est pas une
+  garantie. Seule la carte grise fait foi. » ;
+- l'immatriculation et le VIN portent « Vérifié sur la carte (obligatoire) », même sans alerte.
+
+Le score reste dans le relevé des essais (`score_moteur`), où le rapport le confronte à l'exactitude réelle, tranche par tranche, pour
+réviser le seuil d'alerte (85, choisi par prudence et non étalonné). Un test E2E vérifie l'absence de « % », « netteté », « lecture
+nette », « confiance », « fiable » et « certifié » sur l'écran de vérification.
+
+### 9.4 Mode relevé
+
+Accordé par le serveur seulement (`CARTE_GRISE_MESURE=1`, en plus de `?mesure=1`). Analyse détaillée : section 7 du
+[protocole](PROTOCOLE_TEST_CARTES_GRISES.md#7-sécurité-du-mode-relevé).
+
+### 9.5 Photos de téléphone
+
+| Cas | Comportement | Vérifié |
+| --- | --- | --- |
+| HEIC (iPhone) | Lu si le navigateur le décode (Safari). Sinon : « Cette photo est au format HEIC… Utilisez « Photographier la carte grise », ou réglez l'appareil photo sur « Le plus compatible » ». | Message : E2E (Chromium). Lecture par Safari : **non vérifié**. |
+| Photo démesurée | Dimensions lues dans l'en-tête JPEG, PNG ou WebP **avant décodage** : au-delà de 64 millions de pixels, refus immédiat (un téléphone ne peut pas décoder 200 Mpx). Limite de poids portée à 30 Mo. | E2E : 81 Mpx refusée en moins de 5 s, sans démarrer le moteur ; tests unitaires (en-têtes, EXIF de 40 Ko). |
+| 48 Mpx | Réduite à 2 200 pixels de côté puis lue. | E2E sur une image de 8 000 × 6 000 (fond uni, donc légère : la tenue mémoire d'une vraie photo de 48 Mpx sur téléphone est **non vérifiée**). |
+| Faible lumière, prise de biais, inclinaison | Redressement de l'inclinaison ; couleur de fond conservée lors du masquage. | Spécimens : sombre 10/11, biais 10/11, inclinée 10/11 (avant : 8/11). |
+| Ancien format (1234 AB 76) | Immatriculation FNI acceptée. | Spécimens « clio_fni » : 10/11 à 11/11. |
+| Contexte non sécurisé (http sur le Wi-Fi) | Lecture, relevé, téléchargement. | Navigateur sur un nom d'hôte non local en http : OK, aucun moteur resté actif. |
+
+### 9.6 Ce qui est vérifié, ce qui ne l'est pas
+
+Vérifié ici (14 novembre, build de production sauf mention) : lint, types, 180 tests unitaires et d'intégration, 26 tests E2E (2 ignorés
+par conception : fournisseur payant de démonstration désactivé) ; script d'essais : refus d'une base non locale, migrations, adresse
+affichée, connexion de rechargement à chaud (HMR) acceptée pour l'adresse Wi-Fi et refusée pour une autre origine.
+
+Non vérifié : vraies cartes grises ; vrais téléphones (Safari, HEIC, ouverture de l'appareil photo, mémoire, durée) ; le script d'essais
+de bout en bout depuis un téléphone (le bac à sable bloque les WebSockets du navigateur vers une adresse autre que localhost ; le serveur
+les accepte, vérifié en direct) ; en-têtes ajoutés par le serveur web de production.

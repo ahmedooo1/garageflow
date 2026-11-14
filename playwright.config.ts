@@ -24,6 +24,8 @@ export default defineConfig({
     url: baseURL,
     reuseExistingServer: !process.env.CI,
     timeout: 180_000,
+    // Mode relevé de la lecture de carte grise : accordé au seul serveur de test.
+    env: { ...(process.env as Record<string, string>), CARTE_GRISE_MESURE: "1" },
     stdout: "ignore",
     stderr: "pipe",
   },

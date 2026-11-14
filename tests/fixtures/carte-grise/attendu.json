@@ -50,6 +50,25 @@
         "PETIT CLAIRE",
         "7 IMPASSE DES TESTS 76600 LE HAVRE"
       ]
+    },
+    "clio_fni": {
+      "A": "1234 AB 76",
+      "B": "14/05/2006",
+      "D.1": "RENAULT",
+      "D.2": "CR4J7F",
+      "D.2.1": "MRE1432K7583",
+      "D.3": "CLIO",
+      "E": "VF1CR4J7F36000004",
+      "P.1": "1461",
+      "P.2": "63",
+      "P.3": "GO",
+      "P.6": "4",
+      "owner": [
+        "BERNARD LUCIE",
+        "18 CHEMIN DU VERGER",
+        "RESIDENCE DES EXEMPLES",
+        "76130 MONT SAINT AIGNAN"
+      ]
     }
   },
   "images": {
@@ -111,6 +130,21 @@
         "P.2"
       ]
     },
+    "peugeot-sombre.jpg": {
+      "vehicle": "peugeot",
+      "variant": "sombre",
+      "masked": []
+    },
+    "peugeot-perspective.jpg": {
+      "vehicle": "peugeot",
+      "variant": "perspective",
+      "masked": []
+    },
+    "peugeot-cache.png": {
+      "vehicle": "peugeot",
+      "variant": "cache",
+      "masked": []
+    },
     "renault-nominal.png": {
       "vehicle": "renault",
       "variant": "nominal",
@@ -139,6 +173,21 @@
     "tesla-flou.png": {
       "vehicle": "tesla",
       "variant": "flou",
+      "masked": []
+    },
+    "clio_fni-nominal.png": {
+      "vehicle": "clio_fni",
+      "variant": "nominal",
+      "masked": []
+    },
+    "clio_fni-incline.png": {
+      "vehicle": "clio_fni",
+      "variant": "incline",
+      "masked": []
+    },
+    "clio_fni-sombre.jpg": {
+      "vehicle": "clio_fni",
+      "variant": "sombre",
       "masked": []
     },
     "aucun-document.png": {

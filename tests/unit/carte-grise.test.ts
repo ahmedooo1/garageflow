@@ -46,8 +46,8 @@ describe("codes de rubrique", () => {
   it("un code lu approximativement est accepté, avec une réserve", () => {
     const r = extractCarteGrise(page([[[50, "D1"], [160, "RENAULT"]], [[50, "P.6"], [160, "5"]]]), NOW);
     expect(r.fields["D.1"]).toMatchObject({ value: "RENAULT", flags: ["code_approximatif"] });
-    expect(readingLevel(r.fields["D.1"])).toBe("incertaine");
-    expect(readingLevel(r.fields["P.6"])).toBe("nette");
+    expect(readingLevel(r.fields["D.1"])).toBe("a_controler");
+    expect(readingLevel(r.fields["P.6"])).toBe("sans_alerte");
   });
 });
 
@@ -81,11 +81,11 @@ describe("extraction", () => {
       A: "AB-123-CD", B: "12/03/2021", "D.1": "PEUGEOT", "D.2": "MLBYHZR", "D.2.1": "M32PGTVP4425678", "D.3": "308",
       E: "VF3LBYHZPMS234567", "P.1": "1499", "P.2": "96", "P.3": "GO", "P.6": "7",
     });
-    expect(readingLevel(r.fields.A)).toBe("nette");
+    expect(readingLevel(r.fields.A)).toBe("sans_alerte");
     expect(r.rejected).toEqual({});
   });
 
-  it("la netteté suit le mot le moins bien lu, pas la moyenne", () => {
+  it("le score retenu est celui du mot le moins bien lu, pas la moyenne", () => {
     const words = page([[[50, "D.3"], [160, "MODEL 3"]]]);
     words[2].confidence = 40;
     expect(extractCarteGrise(words, NOW).fields["D.3"]).toMatchObject({ value: "MODEL 3", confidence: 40 });
@@ -214,7 +214,7 @@ describe("VIN", () => {
     const r = extractCarteGrise(page([[[160, "AB-123-CD"]], [[950, "VF3LBYHZPMS234567"]]]), NOW);
     expect(r.fields.A).toMatchObject({ value: "AB-123-CD", flags: ["hors_rubrique"] });
     expect(r.fields.E).toMatchObject({ value: "VF3LBYHZPMS234567", flags: ["hors_rubrique"] });
-    expect(readingLevel(r.fields.E)).toBe("incertaine");
+    expect(readingLevel(r.fields.E)).toBe("a_controler");
   });
 });
 
